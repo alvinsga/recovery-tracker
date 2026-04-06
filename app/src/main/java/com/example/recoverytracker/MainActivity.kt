@@ -1,10 +1,6 @@
 package com.example.recoverytracker
 
-import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
-import android.util.Log
-import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,7 +12,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.health.connect.client.PermissionController
@@ -30,13 +25,10 @@ import com.example.recoverytracker.ui.onboarding.OnboardingScreen
 import com.example.recoverytracker.ui.theme.RecoveryTrackerTheme
 
 class MainActivity : ComponentActivity() {
-    private companion object {
-        const val TAG = "RecoveryTracker"
-    }
-
     private val viewModel: HomeViewModel by viewModels {
         HomeViewModelFactory(
-            repository = ServiceLocator.provideRecoveryRepository(applicationContext)
+            repository = ServiceLocator.provideRecoveryRepository(applicationContext),
+            homeSettingsStore = ServiceLocator.provideHomeSettingsStore(applicationContext)
         )
     }
 
@@ -45,35 +37,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             RecoveryTrackerTheme {
-                val context = this
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                val openHealthConnectSettings: () -> Unit = remember {
-                    {
-                        runCatching {
-                            val launchIntent = context.packageManager
-                                .getLaunchIntentForPackage("com.google.android.apps.healthdata")
-                                ?: error("Health Connect app launch intent not found")
-                            context.startActivity(launchIntent)
-                        }.onFailure { firstError ->
-                            Log.w(TAG, "Could not launch Health Connect app", firstError)
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:com.google.android.apps.healthdata")
-                                    )
-                                )
-                            }.onFailure { secondError ->
-                                Log.w(TAG, "Could not open Health Connect app settings", secondError)
-                            }
-                        }
-                        Unit
-                    }
-                }
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = PermissionController.createRequestPermissionResultContract()
                 ) { grantedPermissions ->
-                    Log.d(TAG, "Permission result: $grantedPermissions")
                     viewModel.onPermissionsResult(grantedPermissions)
                 }
 
@@ -87,22 +54,35 @@ class MainActivity : ComponentActivity() {
                             onPrimaryAction = viewModel::checkHealthConnectAndLoad
                         )
 
-                        is HomeUiState.NeedsPermissions -> OnboardingScreen(
-                            title = "Permissions Required",
-                            message = currentState.message,
-                            primaryActionLabel = "Grant Permissions",
-                            onPrimaryAction = {
-                                Log.d(TAG, "Requesting Health Connect permissions: ${viewModel.requiredPermissions}")
+                        is HomeUiState.Ready -> HomeScreen(
+                            state = currentState,
+                            onRefresh = viewModel::refresh,
+                            onRequestPermissions = {
                                 permissionLauncher.launch(viewModel.requiredPermissions)
                             },
-                            secondaryActionLabel = "Open Health Connect Settings",
-                            onSecondaryAction = openHealthConnectSettings
-                        )
-
-                        is HomeUiState.Ready -> HomeScreen(
-                            summaries = currentState.summaries,
-                            isRefreshing = currentState.isRefreshing,
-                            onRefresh = viewModel::refresh
+                            onDismissMessage = viewModel::dismissMessage,
+                            onSelectLogDate = viewModel::selectLogDate,
+                            onMoveLogDate = viewModel::moveLogDateBy,
+                            onBehaviorSelectedChange = viewModel::setBehaviorSelected,
+                            onBehaviorNumericChange = viewModel::setBehaviorNumericInput,
+                            onBehaviorTimeChange = viewModel::setBehaviorTimeMinutes,
+                            onLogTabSelected = viewModel::showTodayLogDate,
+                            onLogTabExit = viewModel::flushPendingBehaviorSave,
+                            onSelectAnalysisStartDate = viewModel::setAnalysisStartDate,
+                            onBehaviorAssociationsWindowChange = viewModel::setBehaviorAssociationsWindow,
+                            onDoseResponseWindowChange = viewModel::setDoseResponseWindow,
+                            onRiskLikelihoodWindowChange = viewModel::setRiskLikelihoodWindow,
+                            onMinGroupSizeChange = viewModel::setMinGroupSize,
+                            onHrvWeightChange = viewModel::setHrvWeight,
+                            onRhrWeightChange = viewModel::setRhrWeight,
+                            onSleepWeightChange = viewModel::setSleepWeight,
+                            onSleepTargetHoursChange = viewModel::setSleepTargetHours,
+                            onDefaultLateMealTimeMinutesChange = viewModel::setDefaultLateMealTimeMinutes,
+                            onDefaultCaffeineTimeMinutesChange = viewModel::setDefaultCaffeineTimeMinutes,
+                            onBehaviorTrackedChange = viewModel::setBehaviorTracked,
+                            onAddBehavior = viewModel::addBehavior,
+                            onRemoveBehavior = viewModel::removeBehavior,
+                            onLoadRawData = viewModel::loadRawHealthConnectData
                         )
 
                         is HomeUiState.Error -> OnboardingScreen(

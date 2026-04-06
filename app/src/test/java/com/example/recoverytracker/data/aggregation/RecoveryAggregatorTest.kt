@@ -51,9 +51,9 @@ class RecoveryAggregatorTest {
             syncedAt = Instant.parse("2026-04-06T10:00:00Z")
         )
 
-        assertEquals(55.0, summaries[0].restingHrAvgBpm, 0.0001)
-        assertEquals(42.0, summaries[0].hrvRmssdAvgMs, 0.0001)
-        assertEquals(70.0, summaries[1].restingHrAvgBpm, 0.0001)
+        assertEquals(55.0, summaries[0].restingHrAvgBpm ?: Double.NaN, 0.0001)
+        assertEquals(42.0, summaries[0].hrvRmssdAvgMs ?: Double.NaN, 0.0001)
+        assertEquals(70.0, summaries[1].restingHrAvgBpm ?: Double.NaN, 0.0001)
         assertNull(summaries[1].hrvRmssdAvgMs)
     }
 

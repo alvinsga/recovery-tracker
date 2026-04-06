@@ -6,10 +6,17 @@ import androidx.health.connect.client.records.RestingHeartRateRecord
 import androidx.health.connect.client.records.SleepSessionRecord
 
 object HealthConnectConfig {
-    val requiredReadPermissions: Set<String> = setOf(
-        HealthPermission.getReadPermission(RestingHeartRateRecord::class),
-        HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class),
+    val readRestingHeartRatePermission: String =
+        HealthPermission.getReadPermission(RestingHeartRateRecord::class)
+    val readHrvRmssdPermission: String =
+        HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class)
+    val readSleepPermission: String =
         HealthPermission.getReadPermission(SleepSessionRecord::class)
+
+    val requiredReadPermissions: Set<String> = setOf(
+        readRestingHeartRatePermission,
+        readHrvRmssdPermission,
+        readSleepPermission
     )
 }
 

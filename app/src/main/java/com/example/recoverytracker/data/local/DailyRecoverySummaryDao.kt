@@ -13,7 +13,7 @@ interface DailyRecoverySummaryDao {
             "WHERE date BETWEEN :startDate AND :endDate " +
             "ORDER BY date DESC"
     )
-    fun observeLast3Days(
+    fun observeDateRange(
         startDate: String,
         endDate: String
     ): Flow<List<DailyRecoverySummaryEntity>>
