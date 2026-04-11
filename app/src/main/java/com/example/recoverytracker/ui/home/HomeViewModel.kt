@@ -1,5 +1,6 @@
 package com.example.recoverytracker.ui.home
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.recoverytracker.data.analysis.BehaviorDefinition
@@ -553,6 +554,47 @@ class HomeViewModel(
                         )
                     }
                 )
+            }
+        }
+    }
+
+    fun exportDatabase(destination: Uri) {
+        viewModelScope.launch {
+            flushPendingBehaviorSaveInternal()
+            val result = repository.exportDatabase(destination)
+            _uiState.update { current ->
+                if (current is HomeUiState.Ready) {
+                    current.copy(
+                        transientMessage = result.fold(
+                            onSuccess = { "Database exported as a standard SQLite (.sqlite) file." },
+                            onFailure = { it.localizedMessage ?: "Could not export database." }
+                        )
+                    )
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
+    fun importDatabase(source: Uri) {
+        viewModelScope.launch {
+            flushPendingBehaviorSaveInternal()
+            val result = repository.importDatabase(source)
+            if (result.isSuccess) {
+                restartAnalyticsCollection()
+            }
+            _uiState.update { current ->
+                if (current is HomeUiState.Ready) {
+                    current.copy(
+                        transientMessage = result.fold(
+                            onSuccess = { "Database imported successfully from SQLite backup." },
+                            onFailure = { it.localizedMessage ?: "Could not import database." }
+                        )
+                    )
+                } else {
+                    current
+                }
             }
         }
     }

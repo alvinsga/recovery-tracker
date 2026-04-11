@@ -21,6 +21,9 @@ interface DailyRecoverySummaryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(summaries: List<DailyRecoverySummaryEntity>): List<Long>
 
+    @Query("DELETE FROM daily_recovery_summary")
+    suspend fun clearAll(): Int
+
     @Query("DELETE FROM daily_recovery_summary WHERE date BETWEEN :startDate AND :endDate")
     suspend fun clearDateRange(startDate: String, endDate: String): Int
 }

@@ -2,7 +2,11 @@ package com.example.recoverytracker.ui.home
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
@@ -50,6 +54,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -110,7 +115,17 @@ private enum class DashboardTab(
     HOME("Home", Icons.Outlined.Home),
     LOG("Log", Icons.Outlined.Edit),
     TRENDS("Trends", Icons.Outlined.ShowChart),
+    SIGNALS("Signals", Icons.Outlined.ShowChart),
     SETTINGS("Settings", Icons.Outlined.Settings)
+}
+
+private enum class SettingsSubPage {
+    ROOT,
+    ANALYTICS_SETTINGS,
+    BEHAVIOR_LIBRARY,
+    MODEL_PARAMETERS,
+    DATABASE_BACKUP,
+    HEALTH_CONNECT_RAW_DATA
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -141,7 +156,9 @@ fun HomeScreen(
     onBehaviorTrackedChange: (String, Boolean) -> Unit,
     onAddBehavior: (String, BehaviorInputType) -> Unit,
     onRemoveBehavior: (String) -> Unit,
-    onLoadRawData: () -> Unit
+    onLoadRawData: () -> Unit,
+    onExportDatabase: () -> Unit,
+    onImportDatabase: () -> Unit
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(DashboardTab.HOME) }
     val missingPermissions = remember(state.requiredPermissions, state.grantedPermissions) {
@@ -166,21 +183,7 @@ fun HomeScreen(
                     containerColor = PureWhite,
                     titleContentColor = VercelBlack
                 ),
-                title = { Text("Recovery Tracker", style = MaterialTheme.typography.titleMedium) },
-                actions = {
-                    IconButton(
-                        onClick = onRefresh,
-                        enabled = !state.isRefreshing,
-                        modifier = Modifier
-                            .border(
-                                width = 1.dp,
-                                color = Gray100,
-                                shape = RoundedCornerShape(6.dp)
-                            )
-                    ) {
-                        Text("↻", style = MaterialTheme.typography.titleMedium, color = VercelBlack)
-                    }
-                }
+                title = { Text("Recovery Tracker", style = MaterialTheme.typography.titleMedium) }
             )
         },
         bottomBar = {
@@ -242,7 +245,11 @@ fun HomeScreen(
             }
 
             when (selectedTab) {
-                DashboardTab.HOME -> HomeTabContent(state = state)
+                DashboardTab.HOME -> HomeTabContent(
+                    state = state,
+                    isRefreshing = state.isRefreshing,
+                    onRefresh = onRefresh
+                )
                 DashboardTab.LOG -> LogTabContent(
                     state = state,
                     onSelectLogDate = onSelectLogDate,
@@ -252,7 +259,16 @@ fun HomeScreen(
                     onBehaviorTimeChange = onBehaviorTimeChange
                 )
 
-                DashboardTab.TRENDS -> TrendsTabContent(state = state)
+                DashboardTab.TRENDS -> TrendsTabContent(
+                    state = state,
+                    isRefreshing = state.isRefreshing,
+                    onRefresh = onRefresh
+                )
+                DashboardTab.SIGNALS -> PatternSignalsTabContent(
+                    state = state,
+                    isRefreshing = state.isRefreshing,
+                    onRefresh = onRefresh
+                )
                 DashboardTab.SETTINGS -> SettingsTabContent(
                     state = state,
                     onSelectAnalysisStartDate = onSelectAnalysisStartDate,
@@ -269,7 +285,9 @@ fun HomeScreen(
                     onBehaviorTrackedChange = onBehaviorTrackedChange,
                     onAddBehavior = onAddBehavior,
                     onRemoveBehavior = onRemoveBehavior,
-                    onLoadRawData = onLoadRawData
+                    onLoadRawData = onLoadRawData,
+                    onExportDatabase = onExportDatabase,
+                    onImportDatabase = onImportDatabase
                 )
             }
         }
@@ -277,35 +295,44 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HomeTabContent(state: HomeUiState.Ready) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+private fun HomeTabContent(
+    state: HomeUiState.Ready,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit
+) {
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
     ) {
-        item {
-            SectionTitle("Today's Recovery vs Baselines")
-        }
-        items(state.insights.metricSnapshots, key = { it.metric.name }) { snapshot ->
-            val permissionMissing = when (snapshot.metric) {
-                RecoveryMetric.RESTING_HR ->
-                    !state.grantedPermissions.contains(HealthConnectConfig.readRestingHeartRatePermission)
-                RecoveryMetric.HRV ->
-                    !state.grantedPermissions.contains(HealthConnectConfig.readHrvRmssdPermission)
-                RecoveryMetric.SLEEP_DURATION ->
-                    !state.grantedPermissions.contains(HealthConnectConfig.readSleepPermission)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                SectionTitle("Today's Recovery vs Baselines")
             }
-            MetricSnapshotVisualCard(
-                snapshot = snapshot,
-                permissionMissing = permissionMissing,
-                recentValues = metricSeries(
-                    metric = snapshot.metric,
-                    recoverySummaries = state.recoverySummaries,
-                    maxPoints = 30
+            items(state.insights.metricSnapshots, key = { it.metric.name }) { snapshot ->
+                val permissionMissing = when (snapshot.metric) {
+                    RecoveryMetric.RESTING_HR ->
+                        !state.grantedPermissions.contains(HealthConnectConfig.readRestingHeartRatePermission)
+                    RecoveryMetric.HRV ->
+                        !state.grantedPermissions.contains(HealthConnectConfig.readHrvRmssdPermission)
+                    RecoveryMetric.SLEEP_DURATION ->
+                        !state.grantedPermissions.contains(HealthConnectConfig.readSleepPermission)
+                }
+                MetricSnapshotVisualCard(
+                    snapshot = snapshot,
+                    permissionMissing = permissionMissing,
+                    recentValues = metricSeries(
+                        metric = snapshot.metric,
+                        recoverySummaries = state.recoverySummaries,
+                        maxPoints = 30
+                    )
                 )
-            )
+            }
         }
-
     }
 }
 
@@ -322,6 +349,7 @@ private fun LogTabContent(
     val trackedBehaviors = state.behaviorLibrary
         .filter { state.trackedBehaviorIds.contains(it.id) }
         .sortedBy { it.name.lowercase(Locale.US) }
+    val behaviorRows = remember(trackedBehaviors) { trackedBehaviors.chunked(2) }
     val formatter = remember { DateTimeFormatter.ofPattern("EEE, MMM d, yyyy") }
     val selectedDateText = remember(state.selectedLogDate) { state.selectedLogDate.format(formatter) }
 
@@ -366,64 +394,96 @@ private fun LogTabContent(
             }
         }
 
-        trackedBehaviors.forEach { behavior ->
-            item(key = "behavior-${behavior.id}") {
-                val valueDraft = state.behaviorDraft.behaviorValues[behavior.id] ?: BehaviorValueDraft()
-                when (behavior.inputType) {
-                    BehaviorInputType.TOGGLE -> {
-                        val selected = valueDraft.enabled
-                        BehaviorCard(
-                            title = behavior.name,
-                            icon = behaviorIcon(behavior.id),
-                            selected = selected,
-                            onToggle = { onBehaviorSelectedChange(behavior.id, !selected) }
-                        )
-                    }
-
-                    BehaviorInputType.NUMBER -> {
-                        val value = valueDraft.numericInput
-                        val selected = value.trim().isNotEmpty()
-                        BehaviorCard(
-                            title = behavior.name,
-                            icon = behaviorIcon(behavior.id),
-                            selected = selected,
-                            onToggle = { onBehaviorSelectedChange(behavior.id, !selected) }
-                        ) {
-                            OutlinedTextField(
-                                modifier = Modifier.fillMaxWidth(),
-                                value = value,
-                                onValueChange = { onBehaviorNumericChange(behavior.id, it) },
-                                label = { Text(numberLabelForBehavior(behavior.id)) },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                shape = RoundedCornerShape(6.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = VercelBlack,
-                                    unfocusedBorderColor = Gray100,
-                                    focusedLabelColor = VercelBlack,
-                                    unfocusedLabelColor = Gray600
-                                )
+        behaviorRows.forEach { rowBehaviors ->
+            item(key = "behavior-row-${rowBehaviors.joinToString("-") { it.id }}") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    rowBehaviors.forEach { behavior ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            BehaviorLogItem(
+                                state = state,
+                                behavior = behavior,
+                                onBehaviorSelectedChange = onBehaviorSelectedChange,
+                                onBehaviorNumericChange = onBehaviorNumericChange,
+                                onBehaviorTimeChange = onBehaviorTimeChange
                             )
                         }
                     }
-
-                    BehaviorInputType.TIME -> {
-                        val value = valueDraft.timeMinutes
-                        val selected = value != null
-                        val defaultTime = defaultTimeForBehavior(state, behavior.id)
-                        BehaviorCard(
-                            title = behavior.name,
-                            icon = behaviorIcon(behavior.id),
-                            selected = selected,
-                            onToggle = { onBehaviorSelectedChange(behavior.id, !selected) }
-                        ) {
-                            TimePickerField(
-                                label = timeLabelForBehavior(behavior.id),
-                                valueMinutes = value ?: defaultTime,
-                                onTimeSelected = { onBehaviorTimeChange(behavior.id, it) }
-                            )
-                        }
+                    if (rowBehaviors.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BehaviorLogItem(
+    state: HomeUiState.Ready,
+    behavior: BehaviorLibraryDefinition,
+    onBehaviorSelectedChange: (String, Boolean) -> Unit,
+    onBehaviorNumericChange: (String, String) -> Unit,
+    onBehaviorTimeChange: (String, Int) -> Unit
+) {
+    val valueDraft = state.behaviorDraft.behaviorValues[behavior.id] ?: BehaviorValueDraft()
+    when (behavior.inputType) {
+        BehaviorInputType.TOGGLE -> {
+            val selected = valueDraft.enabled
+            BehaviorCard(
+                title = behavior.name,
+                icon = behaviorIcon(behavior.id),
+                selected = selected,
+                onToggle = { onBehaviorSelectedChange(behavior.id, !selected) }
+            )
+        }
+
+        BehaviorInputType.NUMBER -> {
+            val value = valueDraft.numericInput
+            val selected = value.trim().isNotEmpty()
+            BehaviorCard(
+                title = behavior.name,
+                icon = behaviorIcon(behavior.id),
+                selected = selected,
+                onToggle = { onBehaviorSelectedChange(behavior.id, !selected) }
+            ) {
+                OutlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = value,
+                    onValueChange = { onBehaviorNumericChange(behavior.id, it) },
+                    label = { Text(numberLabelForBehavior(behavior.id)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = VercelBlack,
+                        unfocusedBorderColor = Gray100,
+                        focusedLabelColor = VercelBlack,
+                        unfocusedLabelColor = Gray600
+                    )
+                )
+            }
+        }
+
+        BehaviorInputType.TIME -> {
+            val value = valueDraft.timeMinutes
+            val selected = value != null
+            val defaultTime = defaultTimeForBehavior(state, behavior.id)
+            val hideLabel = behavior.id == builtInBehaviorId(BehaviorType.LATE_MEAL) ||
+                behavior.id == builtInBehaviorId(BehaviorType.CAFFEINE)
+            BehaviorCard(
+                title = behavior.name,
+                icon = behaviorIcon(behavior.id),
+                selected = selected,
+                onToggle = { onBehaviorSelectedChange(behavior.id, !selected) }
+            ) {
+                TimePickerField(
+                    label = if (hideLabel) null else timeLabelForBehavior(behavior.id),
+                    valueMinutes = value ?: defaultTime,
+                    onTimeSelected = { onBehaviorTimeChange(behavior.id, it) }
+                )
             }
         }
     }
@@ -471,7 +531,11 @@ private fun defaultTimeForBehavior(state: HomeUiState.Ready, behaviorId: String)
 }
 
 @Composable
-private fun TrendsTabContent(state: HomeUiState.Ready) {
+private fun TrendsTabContent(
+    state: HomeUiState.Ready,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit
+) {
     val comparisons = state.insights.behaviorComparisons
     val impactSummaries = state.insights.behaviorImpactSummaries
     val rowsByBehavior = remember(comparisons) { comparisons.groupBy { it.behavior } }
@@ -482,121 +546,267 @@ private fun TrendsTabContent(state: HomeUiState.Ready) {
         impactSummaries.filterNot { it.enoughData }
     }
     var expandedBehavior by rememberSaveable { mutableStateOf<String?>(null) }
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
     ) {
-        item {
-            SectionTitle("Behavior Associations")
-            Text(
-                text = "Window: ${analysisWindowLabel(state.behaviorAssociationsWindow, state.analysisStartDate)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = Gray500
-            )
-        }
-        if (visibleImpactSummaries.isNotEmpty()) {
-            visibleImpactSummaries.forEach { summary ->
-                item(key = "behavior-${summary.behavior.id}") {
-                    val rows = rowsByBehavior[summary.behavior].orEmpty()
-                    val enoughCount = rows.count { it.enoughData && it.percentDifference != null }
-                    val isExpanded = expandedBehavior == summary.behavior.id
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                SectionTitle("Behavior Associations")
+            }
+            if (visibleImpactSummaries.isNotEmpty()) {
+                visibleImpactSummaries.forEach { summary ->
+                    item(key = "behavior-${summary.behavior.id}") {
+                        val rows = rowsByBehavior[summary.behavior].orEmpty()
+                        val enoughCount = rows.count { it.enoughData && it.percentDifference != null }
+                        val isExpanded = expandedBehavior == summary.behavior.id
 
-                    VercelCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .animateContentSize(),
-                        onClick = {
-                            expandedBehavior = if (isExpanded) null else summary.behavior.id
-                        }
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = summary.behavior.displayName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = if (isExpanded) "Hide" else "View",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                        VercelCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateContentSize(),
+                            onClick = {
+                                expandedBehavior = if (isExpanded) null else summary.behavior.id
                             }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = summary.behavior.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = if (isExpanded) "Hide" else "View",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
 
-                            BehaviorImpactMiniRow(summary = summary)
+                                BehaviorImpactMiniRow(summary = summary)
 
-                            if (isExpanded) {
-                                Text(
-                                    text = "$enoughCount of ${rows.size} component metrics have enough data",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Gray500
-                                )
-                                rows.forEach { row ->
-                                    MetricComparisonPanel(row = row)
+                                if (isExpanded) {
+                                    Text(
+                                        text = "$enoughCount of ${rows.size} component metrics have enough data",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Gray500
+                                    )
+                                    rows.forEach { row ->
+                                        MetricComparisonPanel(row = row)
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        if (lockedImpactSummaries.isNotEmpty()) {
+            if (lockedImpactSummaries.isNotEmpty()) {
+                item {
+                    VercelCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Need at least ${state.minGroupSize} days with behavior = Yes and ${state.minGroupSize} days with behavior = No.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Gray500
+                            )
+                        }
+                    }
+                }
+
+                lockedImpactSummaries.forEach { summary ->
+                    item(key = "behavior-locked-${summary.behavior.id}") {
+                        LockedTrendBehaviorCard(
+                            summary = summary,
+                            minGroupSize = state.minGroupSize
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PatternSignalsTabContent(
+    state: HomeUiState.Ready,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit
+) {
+    val impactSummaries = state.insights.behaviorImpactSummaries
+    val parsedLinearSignals = remember(state.insights.regressionSignals) {
+        state.insights.regressionSignals
+            .filter { it.modelLabel == "Linear" }
+            .mapNotNull { parseLinearSignal(it.message) }
+    }
+    val parsedLogisticSignals = remember(state.insights.regressionSignals) {
+        state.insights.regressionSignals
+            .filter { it.modelLabel == "Logistic-style" }
+            .mapNotNull { parseLogisticSignal(it.message) }
+    }
+    val linearByBehavior = remember(parsedLinearSignals) {
+        parsedLinearSignals.groupBy { signal -> patternBehaviorNameForPredictor(signal.predictor) }
+    }
+    val logisticByBehavior = remember(parsedLogisticSignals) {
+        parsedLogisticSignals.groupBy { signal -> signal.behavior }
+    }
+
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             item {
-                VercelCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                SectionTitle("Pattern Signals")
+            }
+
+            if (impactSummaries.isEmpty()) {
+                item {
+                    EmptyCard("No behavior patterns yet.")
+                }
+                return@LazyColumn
+            }
+
+            impactSummaries.forEach { summary ->
+                item(key = "pattern-${summary.behavior.id}") {
+                    val behaviorName = summary.behavior.displayName
+                    val linearSignals = linearByBehavior[behaviorName].orEmpty()
+                    val logisticSignals = logisticByBehavior[behaviorName].orEmpty()
+                    val yesNeeded = (state.minGroupSize - summary.exposedCount).coerceAtLeast(0)
+                    val noNeeded = (state.minGroupSize - summary.unexposedCount).coerceAtLeast(0)
+                    val missingGuidance = if (summary.enoughData) {
+                        null
+                    } else {
+                        missingRecordGuidance(behaviorName = behaviorName, yesNeeded = yesNeeded, noNeeded = noNeeded)
+                    }
+
+                    PatternSignalBehaviorCard(
+                        behaviorName = behaviorName,
+                        linearSignals = linearSignals,
+                        logisticSignals = logisticSignals,
+                        missingGuidance = missingGuidance
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PatternSignalBehaviorCard(
+    behaviorName: String,
+    linearSignals: List<ParsedLinearSignal>,
+    logisticSignals: List<ParsedLogisticSignal>,
+    missingGuidance: String?
+) {
+    val signalCount = linearSignals.size + logisticSignals.size
+    val hasSignals = signalCount > 0
+    VercelCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .alpha(if (hasSignals) 1f else 0.56f)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = behaviorName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            if (hasSignals && linearSignals.isNotEmpty()) {
+                Text(
+                    text = "Dose-response",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = VercelBlack
+                )
+                linearSignals.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
                     ) {
                         Text(
-                            text = if (visibleImpactSummaries.isEmpty()) {
-                                "Keep logging to unlock behavior trends"
-                            } else {
-                                "More trends unlock with a bit more data"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
+                            text = row.icon,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = row.iconColor
                         )
                         Text(
-                            text = "Need at least ${state.minGroupSize} days with behavior = Yes and ${state.minGroupSize} days with behavior = No.",
+                            text = "${row.deltaLabel} ${row.direction} ${row.metric.displayName.lowercase(Locale.US)} ${predictorIncrementLabel(row.predictor)}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Gray500
+                            color = VercelBlack
                         )
                     }
                 }
             }
 
-            lockedImpactSummaries.forEach { summary ->
-                item(key = "behavior-locked-${summary.behavior.id}") {
-                    LockedTrendBehaviorCard(
-                        summary = summary,
-                        minGroupSize = state.minGroupSize
-                    )
+            if (hasSignals && logisticSignals.isNotEmpty()) {
+                Text(
+                    text = "Risk likelihood",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = VercelBlack
+                )
+                logisticSignals.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = row.icon,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = row.iconColor
+                        )
+                        Text(
+                            text = "${row.odds.format(2)}x ${row.direction} odds of ${unfavorableLabel(row.metric)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VercelBlack
+                        )
+                    }
                 }
             }
-        }
 
-        item {
-            RegressionSection(
-                signals = state.insights.regressionSignals,
-                behaviorImpactSummaries = impactSummaries,
-                minGroupSize = state.minGroupSize,
-                doseResponseWindowLabel = analysisWindowLabel(
-                    state.doseResponseWindow,
-                    state.analysisStartDate
-                ),
-                riskLikelihoodWindowLabel = analysisWindowLabel(
-                    state.riskLikelihoodWindow,
-                    state.analysisStartDate
+            if (!hasSignals) {
+                Text(
+                    text = "No clear pattern signal yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Gray500
                 )
-            )
+            }
+
+            if (missingGuidance != null) {
+                Text(
+                    text = missingGuidance,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Gray500
+                )
+            }
         }
     }
 }
@@ -618,49 +828,189 @@ private fun SettingsTabContent(
     onBehaviorTrackedChange: (String, Boolean) -> Unit,
     onAddBehavior: (String, BehaviorInputType) -> Unit,
     onRemoveBehavior: (String) -> Unit,
-    onLoadRawData: () -> Unit
+    onLoadRawData: () -> Unit,
+    onExportDatabase: () -> Unit,
+    onImportDatabase: () -> Unit
 ) {
-    val context = LocalContext.current
+    var selectedSettingsPage by rememberSaveable { mutableStateOf(SettingsSubPage.ROOT) }
+    var showAddBehaviorForm by rememberSaveable { mutableStateOf(false) }
     var newBehaviorName by rememberSaveable { mutableStateOf("") }
     var newBehaviorInputType by rememberSaveable { mutableStateOf(BehaviorInputType.TOGGLE) }
     var pendingDeleteBehaviorId by rememberSaveable { mutableStateOf<String?>(null) }
     val startDateLabel = remember(state.analysisStartDate) {
         state.analysisStartDate.format(DateTimeFormatter.ofPattern("d MMMM yyyy"))
     }
-    val rawData = state.rawData
 
-    pendingDeleteBehaviorId?.let { behaviorId ->
-        val behaviorName = state.behaviorLibrary.firstOrNull { it.id == behaviorId }?.name ?: return@let
-        AlertDialog(
-            onDismissRequest = { pendingDeleteBehaviorId = null },
-            title = { Text("Delete behavior?") },
-            text = {
-                Text("Delete \"$behaviorName\" permanently? This also removes saved entries for it.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onRemoveBehavior(behaviorId)
-                        pendingDeleteBehaviorId = null
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MetricNegativeRed,
-                        contentColor = PureWhite
-                    )
-                ) {
-                    Text("Delete")
+    if (selectedSettingsPage == SettingsSubPage.BEHAVIOR_LIBRARY) {
+        pendingDeleteBehaviorId?.let { behaviorId ->
+            val behaviorName = state.behaviorLibrary.firstOrNull { it.id == behaviorId }?.name ?: return@let
+            AlertDialog(
+                onDismissRequest = { pendingDeleteBehaviorId = null },
+                title = { Text("Delete behavior?") },
+                text = {
+                    Text("Delete \"$behaviorName\" permanently? This also removes saved entries for it.")
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onRemoveBehavior(behaviorId)
+                            pendingDeleteBehaviorId = null
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MetricNegativeRed,
+                            contentColor = PureWhite
+                        )
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { pendingDeleteBehaviorId = null },
+                        colors = ButtonDefaults.textButtonColors(contentColor = VercelBlack)
+                    ) {
+                        Text("Cancel")
+                    }
                 }
+            )
+        }
+    }
+
+    BackHandler(enabled = selectedSettingsPage != SettingsSubPage.ROOT) {
+        selectedSettingsPage = SettingsSubPage.ROOT
+    }
+
+    when (selectedSettingsPage) {
+        SettingsSubPage.ROOT -> SettingsRootPage(
+            onOpenAnalyticsSettingsPage = { selectedSettingsPage = SettingsSubPage.ANALYTICS_SETTINGS },
+            onOpenBehaviorLibraryPage = { selectedSettingsPage = SettingsSubPage.BEHAVIOR_LIBRARY },
+            onOpenModelParametersPage = { selectedSettingsPage = SettingsSubPage.MODEL_PARAMETERS },
+            onOpenDatabaseBackupPage = { selectedSettingsPage = SettingsSubPage.DATABASE_BACKUP },
+            onOpenHealthConnectRawDataPage = { selectedSettingsPage = SettingsSubPage.HEALTH_CONNECT_RAW_DATA }
+        )
+
+        SettingsSubPage.ANALYTICS_SETTINGS -> AnalyticsSettingsPage(
+            state = state,
+            startDateLabel = startDateLabel,
+            onSelectAnalysisStartDate = onSelectAnalysisStartDate,
+            onBehaviorAssociationsWindowChange = onBehaviorAssociationsWindowChange,
+            onDoseResponseWindowChange = onDoseResponseWindowChange,
+            onRiskLikelihoodWindowChange = onRiskLikelihoodWindowChange
+        )
+
+        SettingsSubPage.BEHAVIOR_LIBRARY -> BehaviorLibrarySettingsPage(
+            state = state,
+            showAddBehaviorForm = showAddBehaviorForm,
+            onShowAddBehaviorFormChange = { showAddBehaviorForm = it },
+            newBehaviorName = newBehaviorName,
+            onNewBehaviorNameChange = { newBehaviorName = it },
+            newBehaviorInputType = newBehaviorInputType,
+            onNewBehaviorInputTypeChange = { newBehaviorInputType = it },
+            onBehaviorTrackedChange = onBehaviorTrackedChange,
+            onAddBehavior = { name, inputType ->
+                onAddBehavior(name, inputType)
+                showAddBehaviorForm = false
+                newBehaviorName = ""
+                newBehaviorInputType = BehaviorInputType.TOGGLE
             },
-            dismissButton = {
-                TextButton(
-                    onClick = { pendingDeleteBehaviorId = null },
-                    colors = ButtonDefaults.textButtonColors(contentColor = VercelBlack)
-                ) {
-                    Text("Cancel")
-                }
-            }
+            onRemoveBehavior = { pendingDeleteBehaviorId = it }
+        )
+
+        SettingsSubPage.MODEL_PARAMETERS -> ModelParametersSettingsPage(
+            state = state,
+            onMinGroupSizeChange = onMinGroupSizeChange,
+            onHrvWeightChange = onHrvWeightChange,
+            onRhrWeightChange = onRhrWeightChange,
+            onSleepWeightChange = onSleepWeightChange,
+            onSleepTargetHoursChange = onSleepTargetHoursChange,
+            onDefaultLateMealTimeMinutesChange = onDefaultLateMealTimeMinutesChange,
+            onDefaultCaffeineTimeMinutesChange = onDefaultCaffeineTimeMinutesChange
+        )
+
+        SettingsSubPage.DATABASE_BACKUP -> DatabaseBackupSettingsPage(
+            onExportDatabase = onExportDatabase,
+            onImportDatabase = onImportDatabase
+        )
+
+        SettingsSubPage.HEALTH_CONNECT_RAW_DATA -> HealthConnectRawDataSettingsPage(
+            state = state,
+            onLoadRawData = onLoadRawData
         )
     }
+}
+@Composable
+private fun SettingsRootPage(
+    onOpenAnalyticsSettingsPage: () -> Unit,
+    onOpenBehaviorLibraryPage: () -> Unit,
+    onOpenModelParametersPage: () -> Unit,
+    onOpenDatabaseBackupPage: () -> Unit,
+    onOpenHealthConnectRawDataPage: () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionTitle("Settings")
+            Text(
+                text = "Open a page below to manage each settings area.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
+        item {
+            SettingsNavigationCard(
+                title = "Analytics Settings",
+                description = "Set analysis start date and windows used by insights.",
+                onClick = onOpenAnalyticsSettingsPage
+            )
+        }
+
+        item {
+            SettingsNavigationCard(
+                title = "Behavior Library",
+                description = "Add behaviors, hide/show tracked items, and delete old ones.",
+                onClick = onOpenBehaviorLibraryPage
+            )
+        }
+
+        item {
+            SettingsNavigationCard(
+                title = "Model Parameters",
+                description = "Edit thresholds, metric weights, and default behavior times.",
+                onClick = onOpenModelParametersPage
+            )
+        }
+
+        item {
+            SettingsNavigationCard(
+                title = "Database Backup",
+                description = "Export or import your local app database as a standard SQLite file.",
+                onClick = onOpenDatabaseBackupPage
+            )
+        }
+
+        item {
+            SettingsNavigationCard(
+                title = "Health Connect Raw Data",
+                description = "Inspect raw records and source counts from Health Connect.",
+                onClick = onOpenHealthConnectRawDataPage
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnalyticsSettingsPage(
+    state: HomeUiState.Ready,
+    startDateLabel: String,
+    onSelectAnalysisStartDate: (LocalDate) -> Unit,
+    onBehaviorAssociationsWindowChange: (AnalysisWindowOption) -> Unit,
+    onDoseResponseWindowChange: (AnalysisWindowOption) -> Unit,
+    onRiskLikelihoodWindowChange: (AnalysisWindowOption) -> Unit
+) {
+    val context = LocalContext.current
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -668,7 +1018,7 @@ private fun SettingsTabContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            SectionTitle("Analysis Settings")
+            SectionTitle("Analytics Settings")
             Text(
                 text = "Set the custom start date and window used by each analysis.",
                 style = MaterialTheme.typography.bodySmall
@@ -728,11 +1078,23 @@ private fun SettingsTabContent(
                 }
             }
         }
+    }
+}
 
+@Composable
+private fun DatabaseBackupSettingsPage(
+    onExportDatabase: () -> Unit,
+    onImportDatabase: () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         item {
-            SectionTitle("Behavior Library")
+            SectionTitle("Database Backup")
             Text(
-                text = "Behaviors start with defaults. Add more and choose toggle, number, or time input.",
+                text = "Export or import your local app database as a standard SQLite (.sqlite) file.",
                 style = MaterialTheme.typography.bodySmall
             )
         }
@@ -741,170 +1103,51 @@ private fun SettingsTabContent(
             VercelCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
-                        value = newBehaviorName,
-                        onValueChange = { newBehaviorName = it },
-                        label = { Text("New behavior name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = VercelBlack,
-                            focusedLabelColor = VercelBlack
-                        )
-                    )
                     Text(
-                        text = "Input type",
+                        text = "Import replaces all current local logs and summaries.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Gray500
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        BehaviorInputType.entries.forEach { inputType ->
-                            val selected = inputType == newBehaviorInputType
-                            TextButton(
-                                onClick = { newBehaviorInputType = inputType },
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = if (selected) VercelBlack else Gray600
-                                ),
-                                modifier = Modifier.border(
-                                    width = 1.dp,
-                                    color = if (selected) VercelBlack else Gray100,
-                                    shape = RoundedCornerShape(6.dp)
-                                )
-                            ) {
-                                Text(
-                                    text = inputType.name.lowercase(Locale.US).replaceFirstChar { it.uppercase() },
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
-                        }
-                    }
-                    Button(
-                        onClick = {
-                            onAddBehavior(newBehaviorName, newBehaviorInputType)
-                            newBehaviorName = ""
-                            newBehaviorInputType = BehaviorInputType.TOGGLE
-                        },
-                        enabled = newBehaviorName.trim().isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = VercelBlack,
-                            contentColor = PureWhite
-                        )
-                    ) {
-                        Text("Create behavior")
-                    }
-
-                    state.behaviorLibrary
-                        .sortedBy { it.name.lowercase(Locale.US) }
-                        .forEach { behavior ->
-                        val tracked = state.trackedBehaviorIds.contains(behavior.id)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        Button(
+                            onClick = onExportDatabase,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VercelBlack,
+                                contentColor = PureWhite
+                            )
                         ) {
-                            Column {
-                                Text(behavior.name, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    behavior.inputType.name.lowercase(Locale.US).replaceFirstChar { it.uppercase() },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Gray500
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                TextButton(
-                                    onClick = { onBehaviorTrackedChange(behavior.id, !tracked) },
-                                    colors = ButtonDefaults.textButtonColors(
-                                        contentColor = if (tracked) VercelBlack else Gray600
-                                    ),
-                                    modifier = Modifier.border(
-                                        width = 1.dp,
-                                        color = if (tracked) VercelBlack else Gray100,
-                                        shape = RoundedCornerShape(6.dp)
-                                    )
-                                ) {
-                                    Text(
-                                        text = if (tracked) "Tracking" else "Hidden",
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                }
-                                TextButton(
-                                    onClick = { pendingDeleteBehaviorId = behavior.id },
-                                    colors = ButtonDefaults.textButtonColors(contentColor = MetricNegativeRed),
-                                    modifier = Modifier.border(
-                                        width = 1.dp,
-                                        color = Gray100,
-                                        shape = RoundedCornerShape(6.dp)
-                                    )
-                                ) {
-                                    Text("Delete", style = MaterialTheme.typography.labelLarge)
-                                }
-                            }
+                            Text("Export Database")
+                        }
+                        Button(
+                            onClick = onImportDatabase,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VercelBlack,
+                                contentColor = PureWhite
+                            )
+                        ) {
+                            Text("Import Database")
                         }
                     }
                 }
             }
         }
+    }
+}
 
-        item {
-            SectionTitle("Model Parameters")
-            Text(
-                text = "Edit thresholds and defaults used by the analysis engine.",
-                style = MaterialTheme.typography.bodySmall
-            )
-        }
+@Composable
+private fun HealthConnectRawDataSettingsPage(
+    state: HomeUiState.Ready,
+    onLoadRawData: () -> Unit
+) {
+    val rawData = state.rawData
 
-        item {
-            VercelCard(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    SettingNumberField(
-                        label = "Min group size",
-                        value = state.minGroupSize.toString(),
-                        onValueChange = onMinGroupSizeChange,
-                        keyboardType = KeyboardType.Number
-                    )
-                    SettingNumberField(
-                        label = "HRV weight",
-                        value = state.hrvWeight.format(2),
-                        onValueChange = onHrvWeightChange,
-                        keyboardType = KeyboardType.Decimal
-                    )
-                    SettingNumberField(
-                        label = "RHR weight",
-                        value = state.rhrWeight.format(2),
-                        onValueChange = onRhrWeightChange,
-                        keyboardType = KeyboardType.Decimal
-                    )
-                    SettingNumberField(
-                        label = "Sleep weight",
-                        value = state.sleepWeight.format(2),
-                        onValueChange = onSleepWeightChange,
-                        keyboardType = KeyboardType.Decimal
-                    )
-                    SettingNumberField(
-                        label = "Sleep target hours",
-                        value = state.sleepTargetHours.format(1),
-                        onValueChange = onSleepTargetHoursChange,
-                        keyboardType = KeyboardType.Decimal
-                    )
-                    TimePickerField(
-                        label = "Default late meal time",
-                        valueMinutes = state.defaultLateMealTimeMinutes,
-                        onTimeSelected = onDefaultLateMealTimeMinutesChange
-                    )
-                    TimePickerField(
-                        label = "Default caffeine time",
-                        valueMinutes = state.defaultCaffeineTimeMinutes,
-                        onTimeSelected = onDefaultCaffeineTimeMinutesChange
-                    )
-                }
-            }
-        }
-
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         item {
             SectionTitle("Health Connect Raw Data")
             Text(
@@ -1020,6 +1263,286 @@ private fun SettingsTabContent(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BehaviorLibrarySettingsPage(
+    state: HomeUiState.Ready,
+    showAddBehaviorForm: Boolean,
+    onShowAddBehaviorFormChange: (Boolean) -> Unit,
+    newBehaviorName: String,
+    onNewBehaviorNameChange: (String) -> Unit,
+    newBehaviorInputType: BehaviorInputType,
+    onNewBehaviorInputTypeChange: (BehaviorInputType) -> Unit,
+    onBehaviorTrackedChange: (String, Boolean) -> Unit,
+    onAddBehavior: (String, BehaviorInputType) -> Unit,
+    onRemoveBehavior: (String) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SectionTitle("Behavior Library")
+                IconButton(
+                    onClick = { onShowAddBehaviorFormChange(!showAddBehaviorForm) },
+                    modifier = Modifier.border(
+                        width = 1.dp,
+                        color = Gray100,
+                        shape = RoundedCornerShape(6.dp)
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (showAddBehaviorForm) Icons.Outlined.Close else Icons.Outlined.Add,
+                        contentDescription = if (showAddBehaviorForm) "Hide new behavior form" else "Add new behavior",
+                        tint = VercelBlack
+                    )
+                }
+            }
+            Text(
+                text = "Add behaviors, change visibility, and delete behaviors from historical logs.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
+        if (showAddBehaviorForm) {
+            item {
+            VercelCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newBehaviorName,
+                        onValueChange = onNewBehaviorNameChange,
+                        label = { Text("New behavior name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = VercelBlack,
+                            focusedLabelColor = VercelBlack
+                        )
+                    )
+                    Text(
+                        text = "Input type",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Gray500
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BehaviorInputType.entries.forEach { inputType ->
+                            val selected = inputType == newBehaviorInputType
+                            TextButton(
+                                onClick = { onNewBehaviorInputTypeChange(inputType) },
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = if (selected) VercelBlack else Gray600
+                                ),
+                                modifier = Modifier.border(
+                                    width = 1.dp,
+                                    color = if (selected) VercelBlack else Gray100,
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                            ) {
+                                Text(
+                                    text = inputType.name.lowercase(Locale.US).replaceFirstChar { it.uppercase() },
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = { onAddBehavior(newBehaviorName, newBehaviorInputType) },
+                        enabled = newBehaviorName.trim().isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VercelBlack,
+                            contentColor = PureWhite
+                        )
+                    ) {
+                        Text("Create behavior")
+                    }
+                }
+            }
+        }
+        }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.behaviorLibrary
+                    .sortedBy { it.name.lowercase(Locale.US) }
+                    .forEach { behavior ->
+                        val tracked = state.trackedBehaviorIds.contains(behavior.id)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(behavior.name, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    behavior.inputType.name.lowercase(Locale.US).replaceFirstChar { it.uppercase() },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Gray500
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(
+                                    onClick = { onBehaviorTrackedChange(behavior.id, !tracked) },
+                                    colors = ButtonDefaults.textButtonColors(
+                                        contentColor = if (tracked) VercelBlack else Gray600
+                                    ),
+                                    modifier = Modifier.border(
+                                        width = 1.dp,
+                                        color = if (tracked) VercelBlack else Gray100,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (tracked) "Tracking" else "Hidden",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onRemoveBehavior(behavior.id) },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = MetricNegativeRed),
+                                    modifier = Modifier.border(
+                                        width = 1.dp,
+                                        color = Gray100,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                ) {
+                                    Text("Delete", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelParametersSettingsPage(
+    state: HomeUiState.Ready,
+    onMinGroupSizeChange: (String) -> Unit,
+    onHrvWeightChange: (String) -> Unit,
+    onRhrWeightChange: (String) -> Unit,
+    onSleepWeightChange: (String) -> Unit,
+    onSleepTargetHoursChange: (String) -> Unit,
+    onDefaultLateMealTimeMinutesChange: (Int) -> Unit,
+    onDefaultCaffeineTimeMinutesChange: (Int) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SectionTitle("Model Parameters")
+            }
+            Text(
+                text = "Edit thresholds and defaults used by the analysis engine.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
+        item {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SettingNumberField(
+                    label = "Min group size",
+                    value = state.minGroupSize.toString(),
+                    onValueChange = onMinGroupSizeChange,
+                    keyboardType = KeyboardType.Number
+                )
+                SettingNumberField(
+                    label = "HRV weight",
+                    value = state.hrvWeight.format(2),
+                    onValueChange = onHrvWeightChange,
+                    keyboardType = KeyboardType.Decimal
+                )
+                SettingNumberField(
+                    label = "RHR weight",
+                    value = state.rhrWeight.format(2),
+                    onValueChange = onRhrWeightChange,
+                    keyboardType = KeyboardType.Decimal
+                )
+                SettingNumberField(
+                    label = "Sleep weight",
+                    value = state.sleepWeight.format(2),
+                    onValueChange = onSleepWeightChange,
+                    keyboardType = KeyboardType.Decimal
+                )
+                SettingNumberField(
+                    label = "Sleep target hours",
+                    value = state.sleepTargetHours.format(1),
+                    onValueChange = onSleepTargetHoursChange,
+                    keyboardType = KeyboardType.Decimal
+                )
+                TimePickerField(
+                    label = "Default late meal time",
+                    valueMinutes = state.defaultLateMealTimeMinutes,
+                    onTimeSelected = onDefaultLateMealTimeMinutesChange
+                )
+                TimePickerField(
+                    label = "Default caffeine time",
+                    valueMinutes = state.defaultCaffeineTimeMinutes,
+                    onTimeSelected = onDefaultCaffeineTimeMinutesChange
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsNavigationCard(
+    title: String,
+    description: String,
+    onClick: () -> Unit
+) {
+    VercelCard(
+        modifier = Modifier.fillMaxWidth(),
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Gray500
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                contentDescription = "Open",
+                tint = VercelBlack
+            )
         }
     }
 }
@@ -1337,11 +1860,6 @@ private fun MetricSnapshotVisualCard(
                 average = snapshot.thirtyDayAverage,
                 percentDiff = snapshot.thirtyDayPercentDiff
             )
-            BaselineAverageRow(
-                metric = snapshot.metric,
-                sevenDayAverage = snapshot.sevenDayAverage,
-                thirtyDayAverage = snapshot.thirtyDayAverage
-            )
 
             if (recentValues.size >= 2) {
                 MiniSparkline(
@@ -1388,39 +1906,10 @@ private fun BaselineDeltaRow(
             color = iconColor
         )
         Text(
-            text = "${abs(percentDiff).format(1)}% $relation $label",
+            text = "${abs(percentDiff).format(1)}% $relation $label (${metricValueLabel(metric, average)})",
             style = MaterialTheme.typography.bodySmall,
             color = if (percentDiff == 0.0) Gray500 else VercelBlack
         )
-    }
-}
-
-@Composable
-private fun BaselineAverageRow(
-    metric: RecoveryMetric,
-    sevenDayAverage: Double?,
-    thirtyDayAverage: Double?
-) {
-    if (sevenDayAverage == null && thirtyDayAverage == null) return
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        sevenDayAverage?.let {
-            Text(
-                text = "7D avg: ${metricValueLabel(metric, it)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = Gray500
-            )
-        }
-        thirtyDayAverage?.let {
-            Text(
-                text = "30D avg: ${metricValueLabel(metric, it)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = Gray500
-            )
-        }
     }
 }
 
@@ -1524,7 +2013,7 @@ private fun DoseResponseCard(
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Dose-response", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text("How each metric changes per +1 unit", style = MaterialTheme.typography.bodySmall, color = Gray500)
-                    Text("Window: $windowLabel", style = MaterialTheme.typography.bodySmall, color = Gray500)
+                    Text("Window: $windowLabel", style = MaterialTheme.typography.labelSmall, color = Gray500)
                 }
                 IconButton(
                     onClick = { showInfo = !showInfo },
@@ -1616,7 +2105,7 @@ private fun RiskLikelihoodCard(
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Risk likelihood", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text("Odds of unfavorable outcomes on behavior days", style = MaterialTheme.typography.bodySmall, color = Gray500)
-                    Text("Window: $windowLabel", style = MaterialTheme.typography.bodySmall, color = Gray500)
+                    Text("Window: $windowLabel", style = MaterialTheme.typography.labelSmall, color = Gray500)
                 }
                 IconButton(
                     onClick = { showInfo = !showInfo },
@@ -1715,11 +2204,6 @@ private fun LockedTrendBehaviorCard(
                 text = guidance,
                 style = MaterialTheme.typography.bodySmall,
                 color = Gray600
-            )
-            Text(
-                text = "Preview: impact score + metric deltas unlock when both groups reach ${minGroupSize}.",
-                style = MaterialTheme.typography.bodySmall,
-                color = Gray500
             )
         }
     }
@@ -1900,6 +2384,16 @@ private fun predictorIncrementLabel(predictor: String): String {
     }
 }
 
+private fun patternBehaviorNameForPredictor(predictor: String): String {
+    return when {
+        predictor.contains("Alcohol units", ignoreCase = true) -> BehaviorType.ALCOHOL.displayName
+        predictor.contains("Meal time", ignoreCase = true) -> BehaviorType.LATE_MEAL.displayName
+        predictor.contains("Last caffeine time", ignoreCase = true) -> BehaviorType.CAFFEINE.displayName
+        predictor.contains("Zone 2 cardio", ignoreCase = true) -> BehaviorType.ZONE_TWO_CARDIO.displayName
+        else -> predictor.replace(Regex("\\s*\\([^)]*\\)$"), "").trim()
+    }
+}
+
 private fun analysisWindowLabel(
     option: AnalysisWindowOption,
     startDate: LocalDate
@@ -1937,7 +2431,7 @@ private fun BehaviorCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onToggle),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
@@ -1954,15 +2448,6 @@ private fun BehaviorCard(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                Text(
-                    text = if (selected) "On" else "Off",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (selected) {
-                        BadgeBlueText
-                    } else {
-                        Gray500
-                    }
-                )
             }
             if (selected && detail != null) {
                 detail()
@@ -2009,7 +2494,7 @@ private fun VercelCard(
 
 @Composable
 private fun TimePickerField(
-    label: String,
+    label: String?,
     valueMinutes: Int,
     onTimeSelected: (Int) -> Unit
 ) {
@@ -2019,30 +2504,39 @@ private fun TimePickerField(
     val display = remember(valueMinutes) { "%02d:%02d".format(hour, minute) }
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Text(text = "$label: $display", style = MaterialTheme.typography.bodyMedium)
-        TextButton(
-            onClick = {
-                TimePickerDialog(
-                    context,
-                    { _, selectedHour, selectedMinute ->
-                        onTimeSelected((selectedHour * 60) + selectedMinute)
-                    },
-                    hour,
-                    minute,
-                    true
-                ).show()
-            },
-            colors = ButtonDefaults.textButtonColors(contentColor = VercelBlack),
-            modifier = Modifier.border(
-                width = 1.dp,
-                color = Gray100,
-                shape = RoundedCornerShape(6.dp)
-            )
-        ) {
-            Text("Pick time")
+        horizontalArrangement = if (label.isNullOrBlank()) {
+            Arrangement.Start
+        } else {
+            Arrangement.SpaceBetween
         }
+    ) {
+        if (!label.isNullOrBlank()) {
+            Text(text = label, style = MaterialTheme.typography.bodyMedium)
+        }
+        Text(
+            text = display,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Medium,
+            color = VercelBlack,
+            modifier = Modifier
+                .border(
+                    width = 1.dp,
+                    color = Gray100,
+                    shape = RoundedCornerShape(6.dp)
+                )
+                .clickable {
+                    TimePickerDialog(
+                        context,
+                        { _, selectedHour, selectedMinute ->
+                            onTimeSelected((selectedHour * 60) + selectedMinute)
+                        },
+                        hour,
+                        minute,
+                        true
+                    ).show()
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+        )
     }
 }
 

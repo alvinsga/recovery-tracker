@@ -1,5 +1,6 @@
 package com.example.recoverytracker.data.repository
 
+import android.net.Uri
 import com.example.recoverytracker.data.health.HealthConnectAvailability
 import com.example.recoverytracker.data.local.DailyBehaviorLogEntity
 import com.example.recoverytracker.data.local.DailyRecoverySummaryEntity
@@ -28,4 +29,6 @@ interface RecoveryRepository {
         startDate: LocalDate,
         endDate: LocalDate
     ): Result<RawHealthConnectData>
+    suspend fun exportDatabase(destination: Uri): Result<Unit>
+    suspend fun importDatabase(source: Uri): Result<Unit>
 }

@@ -1,6 +1,9 @@
 package com.example.recoverytracker.data.repository
 
 import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
 import androidx.health.connect.client.records.Record
@@ -8,6 +11,7 @@ import androidx.health.connect.client.records.RestingHeartRateRecord
 import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
+import androidx.room.withTransaction
 import com.example.recoverytracker.data.aggregation.InstantDoubleSample
 import com.example.recoverytracker.data.aggregation.InstantLongSample
 import com.example.recoverytracker.data.aggregation.InstantRangeSample
@@ -18,6 +22,8 @@ import com.example.recoverytracker.data.local.DailyBehaviorLogDao
 import com.example.recoverytracker.data.local.DailyBehaviorLogEntity
 import com.example.recoverytracker.data.local.DailyRecoverySummaryDao
 import com.example.recoverytracker.data.local.DailyRecoverySummaryEntity
+import com.example.recoverytracker.data.local.RecoveryDatabase
+import java.io.File
 import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
@@ -31,6 +37,7 @@ import kotlinx.coroutines.withContext
 
 class RecoveryRepositoryImpl(
     context: Context,
+    private val database: RecoveryDatabase,
     private val recoveryDao: DailyRecoverySummaryDao,
     private val behaviorDao: DailyBehaviorLogDao,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -188,6 +195,78 @@ class RecoveryRepositoryImpl(
         }
     }
 
+    override suspend fun exportDatabase(destination: Uri): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            val snapshotFile = File(appContext.cacheDir, "recovery_tracker_backup_${System.currentTimeMillis()}.sqlite")
+            if (snapshotFile.exists()) {
+                snapshotFile.delete()
+            }
+            try {
+                val sqliteDb = database.openHelper.writableDatabase
+                sqliteDb.query("PRAGMA wal_checkpoint(FULL)").close()
+                sqliteDb.execSQL("VACUUM INTO '${snapshotFile.absolutePath.escapeSqlLiteral()}'")
+
+                appContext.contentResolver.openOutputStream(destination, "w")?.use { output ->
+                    snapshotFile.inputStream().use { input ->
+                        input.copyTo(output)
+                    }
+                } ?: error("Could not write to the selected file.")
+                Unit
+            } finally {
+                if (snapshotFile.exists()) {
+                    snapshotFile.delete()
+                }
+            }
+        }
+    }
+
+    override suspend fun importDatabase(source: Uri): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            val importedFile = File(appContext.cacheDir, "recovery_tracker_import_${System.currentTimeMillis()}.sqlite")
+            if (importedFile.exists()) {
+                importedFile.delete()
+            }
+            try {
+                appContext.contentResolver.openInputStream(source)?.use { input ->
+                    importedFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: error("Could not read the selected file.")
+
+                val importedDb = SQLiteDatabase.openDatabase(
+                    importedFile.absolutePath,
+                    null,
+                    SQLiteDatabase.OPEN_READONLY
+                )
+
+                val recoveryRows: List<DailyRecoverySummaryEntity>
+                val behaviorRows: List<DailyBehaviorLogEntity>
+                importedDb.use { db ->
+                    require(db.hasTable("daily_recovery_summary") && db.hasTable("daily_behavior_log")) {
+                        "Unsupported backup file. Expected Recovery Tracker SQLite tables."
+                    }
+                    recoveryRows = db.readRecoverySummaries()
+                    behaviorRows = db.readBehaviorLogs()
+                }
+
+                database.withTransaction {
+                    recoveryDao.clearAll()
+                    behaviorDao.clearAll()
+                    if (recoveryRows.isNotEmpty()) {
+                        recoveryDao.upsertAll(recoveryRows)
+                    }
+                    if (behaviorRows.isNotEmpty()) {
+                        behaviorDao.upsertAll(behaviorRows)
+                    }
+                }
+            } finally {
+                if (importedFile.exists()) {
+                    importedFile.delete()
+                }
+            }
+        }
+    }
+
     override suspend fun readRawHealthConnectData(
         startDate: LocalDate,
         endDate: LocalDate
@@ -310,4 +389,136 @@ class RecoveryRepositoryImpl(
             emptyList()
         }
     }
+
+    private fun SQLiteDatabase.hasTable(tableName: String): Boolean {
+        return rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            arrayOf(tableName)
+        ).use { cursor ->
+            cursor.moveToFirst()
+        }
+    }
+
+    private fun SQLiteDatabase.readRecoverySummaries(): List<DailyRecoverySummaryEntity> {
+        return query(
+            "daily_recovery_summary",
+            null,
+            null,
+            null,
+            null,
+            null,
+            "date ASC"
+        ).use { cursor ->
+            val dateIndex = cursor.requireColumn("date")
+            val restingHrIndex = cursor.getColumnIndex("restingHrAvgBpm")
+            val hrvIndex = cursor.getColumnIndex("hrvRmssdAvgMs")
+            val sleepIndex = cursor.getColumnIndex("sleepDurationMinutes")
+            val syncedAtIndex = cursor.requireColumn("lastSyncedAtEpochMillis")
+
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        DailyRecoverySummaryEntity(
+                            date = cursor.getString(dateIndex),
+                            restingHrAvgBpm = cursor.getDoubleOrNull(restingHrIndex),
+                            hrvRmssdAvgMs = cursor.getDoubleOrNull(hrvIndex),
+                            sleepDurationMinutes = cursor.getLongOrNull(sleepIndex),
+                            lastSyncedAtEpochMillis = cursor.getLong(syncedAtIndex)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun SQLiteDatabase.readBehaviorLogs(): List<DailyBehaviorLogEntity> {
+        return query(
+            "daily_behavior_log",
+            null,
+            null,
+            null,
+            null,
+            null,
+            "date ASC"
+        ).use { cursor ->
+            val dateIndex = cursor.requireColumn("date")
+            val updatedAtIndex = cursor.requireColumn("updatedAtEpochMillis")
+            val alcoholEnabledIndex = cursor.getColumnIndex("alcoholEnabled")
+            val alcoholUnitsIndex = cursor.getColumnIndex("alcoholUnits")
+            val lateMealEnabledIndex = cursor.getColumnIndex("lateMealEnabled")
+            val mealTimeMinutesIndex = cursor.getColumnIndex("mealTimeMinutes")
+            val highSugarIndex = cursor.getColumnIndex("highSugar")
+            val caffeineAfterNoonIndex = cursor.getColumnIndex("caffeineAfterNoon")
+            val lastCaffeineTimeMinutesIndex = cursor.getColumnIndex("lastCaffeineTimeMinutes")
+            val drugsIndex = cursor.getColumnIndex("drugs")
+            val meditationIndex = cursor.getColumnIndex("meditation")
+            val zoneTwoCardioMinutesIndex = cursor.getColumnIndex("zoneTwoCardioMinutes")
+            val hydrationIndex = cursor.getColumnIndex("hydration")
+            val screenUsedBeforeBedIndex = cursor.getColumnIndex("screenUsedBeforeBed")
+            val magnesiumIndex = cursor.getColumnIndex("magnesium")
+            val travelIndex = cursor.getColumnIndex("travel")
+            val customBehaviorStatesIndex = cursor.getColumnIndex("customBehaviorStates")
+
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        DailyBehaviorLogEntity(
+                            date = cursor.getString(dateIndex),
+                            alcoholEnabled = cursor.getBooleanOrNull(alcoholEnabledIndex),
+                            alcoholUnits = cursor.getDoubleOrNull(alcoholUnitsIndex),
+                            lateMealEnabled = cursor.getBooleanOrNull(lateMealEnabledIndex),
+                            mealTimeMinutes = cursor.getIntOrNull(mealTimeMinutesIndex),
+                            highSugar = cursor.getBooleanOrNull(highSugarIndex),
+                            caffeineAfterNoon = cursor.getBooleanOrNull(caffeineAfterNoonIndex),
+                            lastCaffeineTimeMinutes = cursor.getIntOrNull(lastCaffeineTimeMinutesIndex),
+                            drugs = cursor.getBooleanOrNull(drugsIndex),
+                            meditation = cursor.getBooleanOrNull(meditationIndex),
+                            zoneTwoCardioMinutes = cursor.getIntOrNull(zoneTwoCardioMinutesIndex),
+                            hydration = cursor.getBooleanOrNull(hydrationIndex),
+                            screenUsedBeforeBed = cursor.getBooleanOrNull(screenUsedBeforeBedIndex),
+                            magnesium = cursor.getBooleanOrNull(magnesiumIndex),
+                            travel = cursor.getBooleanOrNull(travelIndex),
+                            customBehaviorStates = cursor.getStringOrNull(customBehaviorStatesIndex),
+                            updatedAtEpochMillis = cursor.getLong(updatedAtIndex)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun Cursor.requireColumn(columnName: String): Int {
+        val index = getColumnIndex(columnName)
+        require(index != -1) {
+            "Invalid backup file. Missing required column '$columnName'."
+        }
+        return index
+    }
+
+    private fun Cursor.getBooleanOrNull(index: Int): Boolean? {
+        if (index == -1 || isNull(index)) return null
+        return getInt(index) != 0
+    }
+
+    private fun Cursor.getDoubleOrNull(index: Int): Double? {
+        if (index == -1 || isNull(index)) return null
+        return getDouble(index)
+    }
+
+    private fun Cursor.getLongOrNull(index: Int): Long? {
+        if (index == -1 || isNull(index)) return null
+        return getLong(index)
+    }
+
+    private fun Cursor.getIntOrNull(index: Int): Int? {
+        if (index == -1 || isNull(index)) return null
+        return getInt(index)
+    }
+
+    private fun Cursor.getStringOrNull(index: Int): String? {
+        if (index == -1 || isNull(index)) return null
+        return getString(index)
+    }
+
+    private fun String.escapeSqlLiteral(): String = replace("'", "''")
 }

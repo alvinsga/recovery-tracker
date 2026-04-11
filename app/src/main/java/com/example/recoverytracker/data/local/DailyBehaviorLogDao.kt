@@ -24,6 +24,9 @@ interface DailyBehaviorLogDao {
     @Query("SELECT * FROM daily_behavior_log")
     suspend fun readAll(): List<DailyBehaviorLogEntity>
 
+    @Query("DELETE FROM daily_behavior_log")
+    suspend fun clearAll(): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: DailyBehaviorLogEntity): Long
 

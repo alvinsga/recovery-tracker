@@ -2,6 +2,7 @@ package com.example.recoverytracker
 
 import android.os.Bundle
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.core.view.WindowInsetsControllerCompat
 import com.example.recoverytracker.di.ServiceLocator
 import com.example.recoverytracker.ui.home.HomeScreen
 import com.example.recoverytracker.ui.home.HomeUiState
@@ -23,6 +25,8 @@ import com.example.recoverytracker.ui.home.HomeViewModel
 import com.example.recoverytracker.ui.home.HomeViewModelFactory
 import com.example.recoverytracker.ui.onboarding.OnboardingScreen
 import com.example.recoverytracker.ui.theme.RecoveryTrackerTheme
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
     private val viewModel: HomeViewModel by viewModels {
@@ -35,6 +39,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = true
         setContent {
             RecoveryTrackerTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -42,6 +47,20 @@ class MainActivity : ComponentActivity() {
                     contract = PermissionController.createRequestPermissionResultContract()
                 ) { grantedPermissions ->
                     viewModel.onPermissionsResult(grantedPermissions)
+                }
+                val exportDatabaseLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/vnd.sqlite3")
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.exportDatabase(uri)
+                    }
+                }
+                val importDatabaseLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.importDatabase(uri)
+                    }
                 }
 
                 Scaffold(modifier = Modifier.fillMaxSize()) { _ ->
@@ -82,7 +101,21 @@ class MainActivity : ComponentActivity() {
                             onBehaviorTrackedChange = viewModel::setBehaviorTracked,
                             onAddBehavior = viewModel::addBehavior,
                             onRemoveBehavior = viewModel::removeBehavior,
-                            onLoadRawData = viewModel::loadRawHealthConnectData
+                            onLoadRawData = viewModel::loadRawHealthConnectData,
+                            onExportDatabase = {
+                                val backupDate = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+                                exportDatabaseLauncher.launch("recovery-tracker-backup-$backupDate.sqlite")
+                            },
+                            onImportDatabase = {
+                                importDatabaseLauncher.launch(
+                                    arrayOf(
+                                        "application/vnd.sqlite3",
+                                        "application/x-sqlite3",
+                                        "application/octet-stream",
+                                        "*/*"
+                                    )
+                                )
+                            }
                         )
 
                         is HomeUiState.Error -> OnboardingScreen(

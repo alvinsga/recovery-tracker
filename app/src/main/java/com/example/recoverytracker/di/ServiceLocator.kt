@@ -37,6 +37,7 @@ object ServiceLocator {
 
         return RecoveryRepositoryImpl(
             context = appContext,
+            database = database,
             recoveryDao = database.dailyRecoverySummaryDao(),
             behaviorDao = database.dailyBehaviorLogDao()
         )
