@@ -6,6 +6,7 @@ import java.time.LocalDate
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -120,6 +121,95 @@ class InsightAnalyzerTest {
 
         val result = InsightAnalyzer.analyze(recovery, behaviors, today)
         assertTrue(result.regressionSignals.isNotEmpty())
+    }
+
+    @Test
+    fun `analyze regression signals isolate behavior effect when correlated predictors co-occur`() {
+        val today = LocalDate.of(2026, 7, 31)
+        val behaviorRows = (1..90).map { offset ->
+            val day = today.minusDays(offset.toLong())
+            val highSugar = offset % 2 == 0
+            val hydration = highSugar || offset % 5 == 0
+            behavior(
+                date = day.toString(),
+                highSugar = highSugar,
+                hydration = hydration
+            )
+        }
+        val recoveryRows = (0..89).map { dayOffset ->
+            val behaviorOffset = dayOffset + 1
+            val highSugarPreviousDay = behaviorOffset % 2 == 0
+            recovery(
+                date = today.minusDays(dayOffset.toLong()).toString(),
+                hrv = 65.0 + if (highSugarPreviousDay) -8.0 else 0.0,
+                restingHr = 60.0,
+                sleepMinutes = 8 * 60L
+            )
+        }
+
+        val result = InsightAnalyzer.analyze(
+            recoverySummaries = recoveryRows,
+            behaviorLogs = behaviorRows,
+            today = today,
+            behaviorDefinitions = listOf(
+                builtInBehaviorDefinition(BehaviorType.HIGH_SUGAR),
+                builtInBehaviorDefinition(BehaviorType.HYDRATION)
+            )
+        )
+
+        val sugarEffect = signedLinearEffect(
+            result = result,
+            predictorContains = "High sugar",
+            metric = RecoveryMetric.HRV
+        )
+        val hydrationEffect = signedLinearEffect(
+            result = result,
+            predictorContains = "Hydration",
+            metric = RecoveryMetric.HRV
+        )
+
+        assertFalse(sugarEffect.isNaN())
+        assertFalse(hydrationEffect.isNaN())
+        assertTrue(sugarEffect < -2.0)
+        assertTrue(abs(hydrationEffect) < abs(sugarEffect) * 0.6)
+    }
+
+    @Test
+    fun `analyze D-1 signals capture next-day effect across long window`() {
+        val today = LocalDate.of(2026, 7, 31)
+        val behaviorRows = (1..90).map { offset ->
+            val highSugar = offset % 3 == 0
+            behavior(
+                date = today.minusDays(offset.toLong()).toString(),
+                highSugar = highSugar
+            )
+        }
+        val recoveryRows = (0..89).map { dayOffset ->
+            val behaviorOffset = dayOffset + 1
+            val highSugarPreviousDay = behaviorOffset % 3 == 0
+            recovery(
+                date = today.minusDays(dayOffset.toLong()).toString(),
+                hrv = 72.0 + if (highSugarPreviousDay) -6.0 else 0.0,
+                restingHr = 60.0,
+                sleepMinutes = 8 * 60L
+            )
+        }
+
+        val result = InsightAnalyzer.analyze(
+            recoverySummaries = recoveryRows,
+            behaviorLogs = behaviorRows,
+            today = today,
+            behaviorDefinitions = listOf(
+                builtInBehaviorDefinition(BehaviorType.HIGH_SUGAR)
+            )
+        )
+        val highSugarEffect = signedLinearEffect(
+            result = result,
+            predictorContains = "High sugar",
+            metric = RecoveryMetric.HRV
+        )
+        assertFalse(highSugarEffect.isNaN())
+        assertTrue(highSugarEffect < -2.0)
     }
 
     @Test
@@ -252,7 +342,8 @@ class InsightAnalyzerTest {
         highSugar: Boolean? = null,
         caffeine: Boolean? = null,
         caffeineTimeMinutes: Int? = null,
-        cannabis: Boolean? = null
+        cannabis: Boolean? = null,
+        hydration: Boolean? = null
     ): DailyBehaviorLogEntity {
         val states = mutableMapOf<String, String>()
         if (alcoholEnabled == true) {
@@ -270,12 +361,33 @@ class InsightAnalyzerTest {
         if (cannabis == true) {
             states[builtInBehaviorId(BehaviorType.CANNABIS)] = "b1"
         }
+        if (hydration == true) {
+            states[builtInBehaviorId(BehaviorType.HYDRATION)] = "b1"
+        }
 
         return DailyBehaviorLogEntity(
             date = date,
             customBehaviorStates = states.encodeCustomBehaviorStates(),
             updatedAtEpochMillis = 0L
         )
+    }
+
+    private fun signedLinearEffect(
+        result: InsightBundle,
+        predictorContains: String,
+        metric: RecoveryMetric
+    ): Double {
+        val signal = result.regressionSignals.firstOrNull { signal ->
+            signal.modelLabel == "Linear" &&
+                signal.message.contains(predictorContains, ignoreCase = true) &&
+                signal.message.contains(metric.shortLabel, ignoreCase = true)
+        } ?: return Double.NaN
+
+        val match = Regex("associated with (\\d+(?:\\.\\d+)?) [a-zA-Z]+ (higher|lower) ")
+            .find(signal.message) ?: return Double.NaN
+        val magnitude = match.groupValues[1].toDoubleOrNull() ?: return Double.NaN
+        val direction = match.groupValues[2].lowercase(Locale.US)
+        return if (direction == "higher") magnitude else -magnitude
     }
 }
 

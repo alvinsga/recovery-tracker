@@ -2012,7 +2012,7 @@ private fun DoseResponseCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Dose-response", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text("How each metric changes per +1 unit", style = MaterialTheme.typography.bodySmall, color = Gray500)
+                    Text("Adjusted change per +1 unit", style = MaterialTheme.typography.bodySmall, color = Gray500)
                     Text("Window: $windowLabel", style = MaterialTheme.typography.labelSmall, color = Gray500)
                 }
                 IconButton(
@@ -2104,7 +2104,7 @@ private fun RiskLikelihoodCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Risk likelihood", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text("Odds of unfavorable outcomes on behavior days", style = MaterialTheme.typography.bodySmall, color = Gray500)
+                    Text("Adjusted odds of unfavorable outcomes", style = MaterialTheme.typography.bodySmall, color = Gray500)
                     Text("Window: $windowLabel", style = MaterialTheme.typography.labelSmall, color = Gray500)
                 }
                 IconButton(
@@ -2359,11 +2359,11 @@ private fun doseResponseInfoText(parsedSignals: List<ParsedLinearSignal>): Strin
     val example = parsedSignals.firstOrNull()?.let { parsed ->
         "${parsed.deltaLabel} ${parsed.direction} ${parsed.metric.displayName.lowercase(Locale.US)} ${predictorIncrementLabel(parsed.predictor)}"
     } ?: "No clear signal yet."
-    return "This shows how each metric moves when a tracked predictor increases by one unit. Example: $example"
+    return "This shows adjusted next-day changes (behavior on D-1 to recovery on D), controlling for other tracked behaviors, day-of-week, and trend. Example: $example"
 }
 
 private fun riskLikelihoodInfoText(windowLabel: String): String {
-    return "Unfavorable morning means: resting heart rate above baseline, HRV below baseline, or sleep duration below baseline. Baseline is each metric's average within the selected window ($windowLabel). Odds above 1.00x mean higher risk; odds below 1.00x mean lower risk."
+    return "Unfavorable morning means: resting heart rate above baseline, HRV below baseline, or sleep duration below baseline. Baseline is each metric's average within the selected window ($windowLabel). Odds above 1.00x mean higher risk; odds below 1.00x mean lower risk after adjusting for other tracked behaviors, day-of-week, and trend."
 }
 
 private fun unfavorableLabel(metric: RecoveryMetric): String {

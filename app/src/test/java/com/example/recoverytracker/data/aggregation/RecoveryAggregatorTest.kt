@@ -77,4 +77,29 @@ class RecoveryAggregatorTest {
         assertEquals(60L, summaries[1].sleepDurationMinutes)
         assertNull(summaries[2].sleepDurationMinutes)
     }
+
+    @Test
+    fun `buildDailySummaries counts only provided sleep intervals`() {
+        val summaries = RecoveryAggregator.buildDailySummaries(
+            daysDescending = days,
+            zoneId = zoneId,
+            restingHeartRateSamples = emptyList(),
+            hrvRmssdSamples = emptyList(),
+            sleepSessions = listOf(
+                InstantRangeSample(
+                    startTime = Instant.parse("2026-04-06T00:00:00Z"),
+                    endTime = Instant.parse("2026-04-06T01:00:00Z")
+                ),
+                InstantRangeSample(
+                    startTime = Instant.parse("2026-04-06T03:00:00Z"),
+                    endTime = Instant.parse("2026-04-06T06:00:00Z")
+                )
+            ),
+            syncedAt = Instant.parse("2026-04-06T10:00:00Z")
+        )
+
+        assertEquals(240L, summaries[0].sleepDurationMinutes)
+        assertNull(summaries[1].sleepDurationMinutes)
+        assertNull(summaries[2].sleepDurationMinutes)
+    }
 }

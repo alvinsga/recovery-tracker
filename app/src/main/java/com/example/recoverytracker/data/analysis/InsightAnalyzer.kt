@@ -4,12 +4,39 @@ import com.example.recoverytracker.data.local.DailyBehaviorLogEntity
 import com.example.recoverytracker.data.local.DailyRecoverySummaryEntity
 import java.time.LocalDate
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.ln
 
 private data class LinkedDay(
     val recoveryDate: LocalDate,
     val recovery: DailyRecoverySummaryEntity,
     val behavior: DailyBehaviorLogEntity?
+)
+
+private data class RegressionPredictor(
+    val behavior: BehaviorDefinition,
+    val label: String,
+    val valueExtractor: (DailyBehaviorLogEntity?) -> Double,
+    val exposureExtractor: (DailyBehaviorLogEntity?) -> Boolean
+)
+
+private data class RegressionRow(
+    val recoveryDate: LocalDate,
+    val features: DoubleArray,
+    val outcome: Double,
+    val exposures: BooleanArray
+)
+
+private data class BinaryRegressionRow(
+    val recoveryDate: LocalDate,
+    val features: DoubleArray,
+    val event: Double,
+    val exposures: BooleanArray
+)
+
+private data class AdjustedContinuousContrast(
+    val exposedAverage: Double,
+    val unexposedAverage: Double
 )
 
 object InsightAnalyzer {
@@ -21,6 +48,13 @@ object InsightAnalyzer {
     private const val DEFAULT_SLEEP_TARGET_HOURS = 8.0
     private const val IMPACT_SCORE_CLAMP_MIN = -25.0
     private const val IMPACT_SCORE_CLAMP_MAX = 25.0
+    private const val REGRESSION_CONTROL_FEATURES = 7 // time trend + 6 day-of-week dummies
+    private const val REGRESSION_RIDGE_LAMBDA = 1.0
+    private const val LOGISTIC_MAX_ITERATIONS = 40
+    private const val LOGISTIC_CONVERGENCE_EPS = 1e-6
+    private const val LOGISTIC_MIN_WEIGHT = 1e-6
+    private const val LINEAR_MODEL_LABEL = "Linear"
+    private const val LOGISTIC_MODEL_LABEL = "Logistic-style"
 
     fun analyze(
         recoverySummaries: List<DailyRecoverySummaryEntity>,
@@ -123,17 +157,26 @@ object InsightAnalyzer {
         minGroupSize: Int,
         behaviorDefinitions: List<BehaviorDefinition>
     ): List<BehaviorMetricComparison> {
-        return behaviorDefinitions.flatMap { behavior ->
-            RecoveryMetric.entries.map { metric ->
-                val samples = linkedDays.mapNotNull { linked ->
-                    val exposure = behaviorExposure(behavior, linked.behavior)
-                    val outcome = metricValue(metric, linked.recovery) ?: return@mapNotNull null
-                    exposure to outcome
-                }
+        val predictors = regressionPredictors(behaviorDefinitions)
+        if (predictors.isEmpty()) return emptyList()
 
-                val exposedValues = samples.filter { it.first }.map { it.second }
-                val unexposedValues = samples.filter { !it.first }.map { it.second }
-                val enough = exposedValues.size >= minGroupSize && unexposedValues.size >= minGroupSize
+        val rowsByMetric = RecoveryMetric.entries.associateWith { metric ->
+            buildContinuousRegressionRows(
+                linkedDays = linkedDays,
+                metric = metric,
+                predictors = predictors
+            )
+        }
+        val coefficientsByMetric = rowsByMetric.mapValues { (_, rows) ->
+            if (rows.isEmpty()) null else fitRidgeLinear(rows)
+        }
+
+        return behaviorDefinitions.flatMapIndexed { predictorIndex, behavior ->
+            RecoveryMetric.entries.map { metric ->
+                val rows = rowsByMetric[metric].orEmpty()
+                val featureIndex = predictorIndex + 1
+                val exposureCounts = exposureCounts(rows = rows, predictorIndex = predictorIndex)
+                val enough = exposureCounts.first >= minGroupSize && exposureCounts.second >= minGroupSize
 
                 if (!enough) {
                     return@map BehaviorMetricComparison(
@@ -142,14 +185,44 @@ object InsightAnalyzer {
                         exposedAverage = null,
                         unexposedAverage = null,
                         percentDifference = null,
-                        exposedCount = exposedValues.size,
-                        unexposedCount = unexposedValues.size,
+                        exposedCount = exposureCounts.first,
+                        unexposedCount = exposureCounts.second,
                         enoughData = false
                     )
                 }
 
-                val exposedAvg = exposedValues.average()
-                val unexposedAvg = unexposedValues.average()
+                val coefficients = coefficientsByMetric[metric]
+                if (coefficients == null || !hasFeatureVariationContinuous(rows, featureIndex)) {
+                    return@map BehaviorMetricComparison(
+                        behavior = behavior,
+                        metric = metric,
+                        exposedAverage = null,
+                        unexposedAverage = null,
+                        percentDifference = null,
+                        exposedCount = exposureCounts.first,
+                        unexposedCount = exposureCounts.second,
+                        enoughData = false
+                    )
+                }
+
+                val adjustedContrast = adjustedContinuousContrast(
+                    rows = rows,
+                    coefficients = coefficients,
+                    predictorIndex = predictorIndex,
+                    featureIndex = featureIndex
+                ) ?: return@map BehaviorMetricComparison(
+                    behavior = behavior,
+                    metric = metric,
+                    exposedAverage = null,
+                    unexposedAverage = null,
+                    percentDifference = null,
+                    exposedCount = exposureCounts.first,
+                    unexposedCount = exposureCounts.second,
+                    enoughData = false
+                )
+
+                val exposedAvg = adjustedContrast.exposedAverage
+                val unexposedAvg = adjustedContrast.unexposedAverage
                 val percentDiff = if (unexposedAvg == 0.0) null else {
                     ((exposedAvg - unexposedAvg) / unexposedAvg) * 100.0
                 }
@@ -160,8 +233,8 @@ object InsightAnalyzer {
                     exposedAverage = exposedAvg,
                     unexposedAverage = unexposedAvg,
                     percentDifference = percentDiff,
-                    exposedCount = exposedValues.size,
-                    unexposedCount = unexposedValues.size,
+                    exposedCount = exposureCounts.first,
+                    unexposedCount = exposureCounts.second,
                     enoughData = true
                 )
             }
@@ -188,31 +261,61 @@ object InsightAnalyzer {
                 sleepTargetHours = sleepTargetHours
             )
         }
+        val predictors = regressionPredictors(behaviorDefinitions)
+        if (predictors.isEmpty()) return emptyList()
+        val impactRows = buildImpactRegressionRows(
+            linkedDays = linkedDays,
+            recoveryImpactByDate = recoveryImpactByDate,
+            predictors = predictors
+        )
+        val coefficients = fitRidgeLinear(impactRows)
 
-        return behaviorDefinitions.map { behavior ->
-            val samples = linkedDays.mapNotNull { linked ->
-                val score = recoveryImpactByDate[linked.recoveryDate] ?: return@mapNotNull null
-                behaviorExposure(behavior, linked.behavior) to score
-            }
-
-            val exposedValues = samples.filter { it.first }.map { it.second }
-            val unexposedValues = samples.filter { !it.first }.map { it.second }
-            val enoughData = exposedValues.size >= minGroupSize && unexposedValues.size >= minGroupSize
+        return behaviorDefinitions.mapIndexed { predictorIndex, behavior ->
+            val featureIndex = predictorIndex + 1
+            val exposureCounts = exposureCounts(rows = impactRows, predictorIndex = predictorIndex)
+            val enoughData = exposureCounts.first >= minGroupSize && exposureCounts.second >= minGroupSize
 
             if (!enoughData) {
-                return@map BehaviorImpactSummary(
+                return@mapIndexed BehaviorImpactSummary(
                     behavior = behavior,
                     impactScore = null,
                     exposedAverageScore = null,
                     unexposedAverageScore = null,
-                    exposedCount = exposedValues.size,
-                    unexposedCount = unexposedValues.size,
+                    exposedCount = exposureCounts.first,
+                    unexposedCount = exposureCounts.second,
                     enoughData = false
                 )
             }
 
-            val exposedAvg = exposedValues.average()
-            val unexposedAvg = unexposedValues.average()
+            if (coefficients == null || !hasFeatureVariationContinuous(impactRows, featureIndex)) {
+                return@mapIndexed BehaviorImpactSummary(
+                    behavior = behavior,
+                    impactScore = null,
+                    exposedAverageScore = null,
+                    unexposedAverageScore = null,
+                    exposedCount = exposureCounts.first,
+                    unexposedCount = exposureCounts.second,
+                    enoughData = false
+                )
+            }
+
+            val adjustedContrast = adjustedContinuousContrast(
+                rows = impactRows,
+                coefficients = coefficients,
+                predictorIndex = predictorIndex,
+                featureIndex = featureIndex
+            ) ?: return@mapIndexed BehaviorImpactSummary(
+                behavior = behavior,
+                impactScore = null,
+                exposedAverageScore = null,
+                unexposedAverageScore = null,
+                exposedCount = exposureCounts.first,
+                unexposedCount = exposureCounts.second,
+                enoughData = false
+            )
+
+            val exposedAvg = adjustedContrast.exposedAverage
+            val unexposedAvg = adjustedContrast.unexposedAverage
             val impact = exposedAvg - unexposedAvg
 
             BehaviorImpactSummary(
@@ -220,8 +323,8 @@ object InsightAnalyzer {
                 impactScore = impact,
                 exposedAverageScore = exposedAvg,
                 unexposedAverageScore = unexposedAvg,
-                exposedCount = exposedValues.size,
-                unexposedCount = unexposedValues.size,
+                exposedCount = exposureCounts.first,
+                unexposedCount = exposureCounts.second,
                 enoughData = true
             )
         }.sortedWith(
@@ -356,79 +459,471 @@ object InsightAnalyzer {
         minGroupSize: Int,
         behaviorDefinitions: List<BehaviorDefinition>
     ): List<RegressionSignal> {
+        val predictors = regressionPredictors(behaviorDefinitions)
+        if (predictors.isEmpty()) return emptyList()
+
+        val minimumRowsForModel = maxOf(
+            minGroupSize * 2,
+            8
+        )
         val signals = mutableListOf<RegressionSignal>()
 
-        val linearPredictors = behaviorDefinitions
-            .filter { it.inputType != BehaviorInputType.TOGGLE }
-            .map { definition ->
-                val label = when (definition.id) {
-                    builtInBehaviorId(BehaviorType.ALCOHOL) -> "Alcohol units"
-                    builtInBehaviorId(BehaviorType.LATE_MEAL) -> "Meal time (hour)"
-                    builtInBehaviorId(BehaviorType.CAFFEINE) -> "Last caffeine time (hour)"
-                    builtInBehaviorId(BehaviorType.ZONE_TWO_CARDIO) -> "Zone 2 cardio (minutes)"
-                    else -> "${definition.displayName} (unit)"
-                }
-                Triple(definition, label, { behavior: DailyBehaviorLogEntity? ->
-                    behaviorNumericValue(definition, behavior)
-                })
-            }
-
-        linearPredictors.forEach { (_, label, extractor) ->
-            RecoveryMetric.entries.forEach { metric ->
-                val points = linkedDaysForDoseResponse.mapNotNull { linked ->
-                    val x = extractor(linked.behavior) ?: return@mapNotNull null
-                    val y = metricValue(metric, linked.recovery) ?: return@mapNotNull null
-                    x to y
-                }
-                val slope = linearSlope(points)
-                if (slope != null) {
-                    val direction = if (slope >= 0) "higher" else "lower"
-                    signals += RegressionSignal(
-                        modelLabel = "Linear",
-                        message = "$label was associated with ${abs(slope).format(2)} ${metric.unit} $direction ${metric.shortLabel} per +1 unit (n=${points.size}).",
-                        sampleSize = points.size
-                    )
+        RecoveryMetric.entries.forEach { metric ->
+            val continuousRows = buildContinuousRegressionRows(
+                linkedDays = linkedDaysForDoseResponse,
+                metric = metric,
+                predictors = predictors
+            )
+            if (continuousRows.size >= minimumRowsForModel) {
+                val coefficients = fitRidgeLinear(continuousRows)
+                if (coefficients != null) {
+                    predictors.forEachIndexed { predictorIndex, predictor ->
+                        val featureIndex = predictorIndex + 1
+                        if (!hasPredictorSupportContinuous(continuousRows, predictorIndex, minGroupSize)) return@forEachIndexed
+                        if (!hasFeatureVariationContinuous(continuousRows, featureIndex)) return@forEachIndexed
+                        if (featureIndex !in coefficients.indices) return@forEachIndexed
+                        val slope = coefficients[featureIndex]
+                        if (!slope.isFinite()) return@forEachIndexed
+                        val direction = if (slope >= 0.0) "higher" else "lower"
+                        signals += RegressionSignal(
+                            modelLabel = LINEAR_MODEL_LABEL,
+                            message = "${predictor.label} was associated with ${abs(slope).format(2)} ${metric.unit} $direction ${metric.shortLabel} per +1 unit (n=${continuousRows.size}).",
+                            sampleSize = continuousRows.size
+                        )
+                    }
                 }
             }
-        }
 
-        val riskBaselines = riskLikelihoodBaselines(linkedDaysForRiskLikelihood)
-        behaviorDefinitions.forEach { behavior ->
-            RecoveryMetric.entries.forEach { metric ->
-                val baseline = riskBaselines[metric] ?: return@forEach
-                val counts = logisticStyleCounts(linkedDaysForRiskLikelihood, behavior, metric, baseline)
-                val exposedTotal = counts.first + counts.second
-                val unexposedTotal = counts.third + counts.fourth
-                if (exposedTotal < minGroupSize || unexposedTotal < minGroupSize) return@forEach
-                val oddsRatio = oddsRatio(
-                    exposedEvent = counts.first.toDouble(),
-                    exposedNoEvent = counts.second.toDouble(),
-                    unexposedEvent = counts.third.toDouble(),
-                    unexposedNoEvent = counts.fourth.toDouble()
+            val riskBaseline = riskLikelihoodBaseline(linkedDaysForRiskLikelihood, metric)
+            if (riskBaseline != null) {
+                val binaryRows = buildBinaryRegressionRows(
+                    linkedDays = linkedDaysForRiskLikelihood,
+                    metric = metric,
+                    predictors = predictors,
+                    riskBaseline = riskBaseline
                 )
-                val effectWord = if (oddsRatio >= 1.0) "higher" else "lower"
-                val total = exposedTotal + unexposedTotal
-                signals += RegressionSignal(
-                    modelLabel = "Logistic-style",
-                    message = "${behavior.displayName} exposure showed ${oddsRatio.format(2)}x $effectWord odds of unfavorable ${metric.shortLabel} (n=$total).",
-                    sampleSize = total
-                )
+                val eventCount = binaryRows.count { it.event > 0.5 }
+                if (
+                    binaryRows.size >= minimumRowsForModel &&
+                    eventCount in 1 until binaryRows.size
+                ) {
+                    val coefficients = fitRidgeLogistic(binaryRows)
+                    if (coefficients != null) {
+                        predictors.forEachIndexed { predictorIndex, predictor ->
+                            val featureIndex = predictorIndex + 1
+                            if (!hasPredictorSupportBinary(binaryRows, predictorIndex, minGroupSize)) return@forEachIndexed
+                            if (!hasFeatureVariationBinary(binaryRows, featureIndex)) return@forEachIndexed
+                            if (featureIndex !in coefficients.indices) return@forEachIndexed
+                            val coefficient = coefficients[featureIndex]
+                            if (!coefficient.isFinite()) return@forEachIndexed
+                            val oddsRatio = exp(coefficient)
+                            if (!oddsRatio.isFinite()) return@forEachIndexed
+                            val effectWord = if (oddsRatio >= 1.0) "higher" else "lower"
+                            signals += RegressionSignal(
+                                modelLabel = LOGISTIC_MODEL_LABEL,
+                                message = "${predictor.behavior.displayName} exposure showed ${oddsRatio.format(2)}x $effectWord odds of unfavorable ${metric.shortLabel} (n=${binaryRows.size}).",
+                                sampleSize = binaryRows.size
+                            )
+                        }
+                    }
+                }
             }
         }
 
         return signals
-            .sortedByDescending { it.sampleSize }
-            .take(12)
+            .sortedWith(
+                compareByDescending<RegressionSignal> { it.sampleSize }
+                    .thenBy { it.modelLabel }
+                    .thenBy { it.message }
+            )
     }
 
-    private fun riskLikelihoodBaselines(
-        linkedDays: List<LinkedDay>
-    ): Map<RecoveryMetric, Double> {
-        return RecoveryMetric.entries.mapNotNull { metric ->
-            val values = linkedDays.mapNotNull { linked -> metricValue(metric, linked.recovery) }
-            val avg = values.average().takeUnless(Double::isNaN) ?: return@mapNotNull null
-            metric to avg
-        }.toMap()
+    private fun regressionPredictors(
+        behaviorDefinitions: List<BehaviorDefinition>
+    ): List<RegressionPredictor> {
+        return behaviorDefinitions.map { behavior ->
+            RegressionPredictor(
+                behavior = behavior,
+                label = regressionPredictorLabel(behavior),
+                valueExtractor = { log -> behaviorPredictorValue(behavior, log) },
+                exposureExtractor = { log -> behaviorExposure(behavior, log) }
+            )
+        }
+    }
+
+    private fun regressionPredictorLabel(behavior: BehaviorDefinition): String {
+        return when (behavior.id) {
+            builtInBehaviorId(BehaviorType.ALCOHOL) -> "Alcohol units"
+            builtInBehaviorId(BehaviorType.LATE_MEAL) -> "Meal time (hour)"
+            builtInBehaviorId(BehaviorType.CAFFEINE) -> "Last caffeine time (hour)"
+            builtInBehaviorId(BehaviorType.ZONE_TWO_CARDIO) -> "Zone 2 cardio (minutes)"
+            else -> when (behavior.inputType) {
+                BehaviorInputType.TOGGLE -> "${behavior.displayName} (on vs off)"
+                BehaviorInputType.NUMBER -> "${behavior.displayName} (unit)"
+                BehaviorInputType.TIME -> "${behavior.displayName} (hour)"
+            }
+        }
+    }
+
+    private fun buildContinuousRegressionRows(
+        linkedDays: List<LinkedDay>,
+        metric: RecoveryMetric,
+        predictors: List<RegressionPredictor>
+    ): List<RegressionRow> {
+        val startEpochDay = linkedDays.minOfOrNull { it.recoveryDate.toEpochDay() } ?: return emptyList()
+
+        return linkedDays.mapNotNull { linked ->
+            val outcome = metricValue(metric, linked.recovery) ?: return@mapNotNull null
+            val dayBeforeRecoveryLog = linked.behavior
+
+            val predictorValues = DoubleArray(predictors.size)
+            val exposures = BooleanArray(predictors.size)
+            predictors.forEachIndexed { index, predictor ->
+                predictorValues[index] = predictor.valueExtractor(dayBeforeRecoveryLog)
+                exposures[index] = predictor.exposureExtractor(dayBeforeRecoveryLog)
+            }
+
+            RegressionRow(
+                recoveryDate = linked.recoveryDate,
+                features = buildFeatureVector(
+                    predictorValues = predictorValues,
+                    trendDays = (linked.recoveryDate.toEpochDay() - startEpochDay).toDouble(),
+                    dayOfWeekValue = linked.recoveryDate.dayOfWeek.value
+                ),
+                outcome = outcome,
+                exposures = exposures
+            )
+        }
+    }
+
+    private fun buildBinaryRegressionRows(
+        linkedDays: List<LinkedDay>,
+        metric: RecoveryMetric,
+        predictors: List<RegressionPredictor>,
+        riskBaseline: Double
+    ): List<BinaryRegressionRow> {
+        val startEpochDay = linkedDays.minOfOrNull { it.recoveryDate.toEpochDay() } ?: return emptyList()
+
+        return linkedDays.mapNotNull { linked ->
+            val outcome = metricValue(metric, linked.recovery) ?: return@mapNotNull null
+            val dayBeforeRecoveryLog = linked.behavior
+
+            val predictorValues = DoubleArray(predictors.size)
+            val exposures = BooleanArray(predictors.size)
+            predictors.forEachIndexed { index, predictor ->
+                predictorValues[index] = predictor.valueExtractor(dayBeforeRecoveryLog)
+                exposures[index] = predictor.exposureExtractor(dayBeforeRecoveryLog)
+            }
+
+            val unfavorable = when (metric) {
+                RecoveryMetric.RESTING_HR -> outcome > riskBaseline
+                RecoveryMetric.HRV, RecoveryMetric.SLEEP_DURATION -> outcome < riskBaseline
+            }
+
+            BinaryRegressionRow(
+                recoveryDate = linked.recoveryDate,
+                features = buildFeatureVector(
+                    predictorValues = predictorValues,
+                    trendDays = (linked.recoveryDate.toEpochDay() - startEpochDay).toDouble(),
+                    dayOfWeekValue = linked.recoveryDate.dayOfWeek.value
+                ),
+                event = if (unfavorable) 1.0 else 0.0,
+                exposures = exposures
+            )
+        }
+    }
+
+    private fun buildFeatureVector(
+        predictorValues: DoubleArray,
+        trendDays: Double,
+        dayOfWeekValue: Int
+    ): DoubleArray {
+        val features = DoubleArray(1 + predictorValues.size + REGRESSION_CONTROL_FEATURES)
+        features[0] = 1.0
+        predictorValues.forEachIndexed { index, value ->
+            features[index + 1] = value
+        }
+
+        var cursor = 1 + predictorValues.size
+        features[cursor++] = trendDays
+        // Monday..Saturday dummies with Sunday as reference category.
+        for (day in 1..6) {
+            features[cursor++] = if (dayOfWeekValue == day) 1.0 else 0.0
+        }
+        return features
+    }
+
+    private fun buildImpactRegressionRows(
+        linkedDays: List<LinkedDay>,
+        recoveryImpactByDate: Map<LocalDate, Double?>,
+        predictors: List<RegressionPredictor>
+    ): List<RegressionRow> {
+        val startEpochDay = linkedDays.minOfOrNull { it.recoveryDate.toEpochDay() } ?: return emptyList()
+
+        return linkedDays.mapNotNull { linked ->
+            val outcome = recoveryImpactByDate[linked.recoveryDate] ?: return@mapNotNull null
+            val dayBeforeRecoveryLog = linked.behavior
+
+            val predictorValues = DoubleArray(predictors.size)
+            val exposures = BooleanArray(predictors.size)
+            predictors.forEachIndexed { index, predictor ->
+                predictorValues[index] = predictor.valueExtractor(dayBeforeRecoveryLog)
+                exposures[index] = predictor.exposureExtractor(dayBeforeRecoveryLog)
+            }
+
+            RegressionRow(
+                recoveryDate = linked.recoveryDate,
+                features = buildFeatureVector(
+                    predictorValues = predictorValues,
+                    trendDays = (linked.recoveryDate.toEpochDay() - startEpochDay).toDouble(),
+                    dayOfWeekValue = linked.recoveryDate.dayOfWeek.value
+                ),
+                outcome = outcome,
+                exposures = exposures
+            )
+        }
+    }
+
+    private fun exposureCounts(
+        rows: List<RegressionRow>,
+        predictorIndex: Int
+    ): Pair<Int, Int> {
+        var exposedCount = 0
+        var unexposedCount = 0
+        rows.forEach { row ->
+            if (row.exposures[predictorIndex]) exposedCount++ else unexposedCount++
+        }
+        return exposedCount to unexposedCount
+    }
+
+    private fun adjustedContinuousContrast(
+        rows: List<RegressionRow>,
+        coefficients: DoubleArray,
+        predictorIndex: Int,
+        featureIndex: Int
+    ): AdjustedContinuousContrast? {
+        if (rows.isEmpty()) return null
+        if (featureIndex !in rows.first().features.indices) return null
+        if (featureIndex !in coefficients.indices) return null
+
+        val exposedPredictorValues = rows
+            .filter { row -> row.exposures[predictorIndex] }
+            .map { row -> row.features[featureIndex] }
+        val unexposedPredictorValues = rows
+            .filter { row -> !row.exposures[predictorIndex] }
+            .map { row -> row.features[featureIndex] }
+
+        val exposedSetting = exposedPredictorValues.average().takeUnless(Double::isNaN) ?: return null
+        val unexposedSetting = unexposedPredictorValues.average().takeUnless(Double::isNaN) ?: return null
+
+        var exposedPredictionTotal = 0.0
+        var unexposedPredictionTotal = 0.0
+        rows.forEach { row ->
+            val exposedFeatures = row.features.copyOf()
+            exposedFeatures[featureIndex] = exposedSetting
+            exposedPredictionTotal += dot(coefficients, exposedFeatures)
+
+            val unexposedFeatures = row.features.copyOf()
+            unexposedFeatures[featureIndex] = unexposedSetting
+            unexposedPredictionTotal += dot(coefficients, unexposedFeatures)
+        }
+
+        return AdjustedContinuousContrast(
+            exposedAverage = exposedPredictionTotal / rows.size.toDouble(),
+            unexposedAverage = unexposedPredictionTotal / rows.size.toDouble()
+        )
+    }
+
+    private fun hasPredictorSupportContinuous(
+        rows: List<RegressionRow>,
+        predictorIndex: Int,
+        minGroupSize: Int
+    ): Boolean {
+        var exposedCount = 0
+        var unexposedCount = 0
+        rows.forEach { row ->
+            if (row.exposures[predictorIndex]) exposedCount++ else unexposedCount++
+        }
+        return exposedCount >= minGroupSize && unexposedCount >= minGroupSize
+    }
+
+    private fun hasPredictorSupportBinary(
+        rows: List<BinaryRegressionRow>,
+        predictorIndex: Int,
+        minGroupSize: Int
+    ): Boolean {
+        var exposedCount = 0
+        var unexposedCount = 0
+        rows.forEach { row ->
+            if (row.exposures[predictorIndex]) exposedCount++ else unexposedCount++
+        }
+        return exposedCount >= minGroupSize && unexposedCount >= minGroupSize
+    }
+
+    private fun hasFeatureVariationContinuous(rows: List<RegressionRow>, featureIndex: Int): Boolean {
+        val firstRow = rows.firstOrNull() ?: return false
+        if (featureIndex !in firstRow.features.indices) return false
+        val first = firstRow.features[featureIndex]
+        return rows.any { abs(it.features[featureIndex] - first) > 1e-9 }
+    }
+
+    private fun hasFeatureVariationBinary(rows: List<BinaryRegressionRow>, featureIndex: Int): Boolean {
+        val firstRow = rows.firstOrNull() ?: return false
+        if (featureIndex !in firstRow.features.indices) return false
+        val first = firstRow.features[featureIndex]
+        return rows.any { abs(it.features[featureIndex] - first) > 1e-9 }
+    }
+
+    private fun fitRidgeLinear(rows: List<RegressionRow>): DoubleArray? {
+        val featureCount = rows.firstOrNull()?.features?.size ?: return null
+        val xtx = Array(featureCount) { DoubleArray(featureCount) }
+        val xty = DoubleArray(featureCount)
+
+        rows.forEach { row ->
+            val x = row.features
+            val y = row.outcome
+            for (i in 0 until featureCount) {
+                xty[i] += x[i] * y
+                for (j in i until featureCount) {
+                    xtx[i][j] += x[i] * x[j]
+                }
+            }
+        }
+
+        for (i in 0 until featureCount) {
+            for (j in 0 until i) {
+                xtx[i][j] = xtx[j][i]
+            }
+        }
+        for (i in 1 until featureCount) {
+            xtx[i][i] += REGRESSION_RIDGE_LAMBDA
+        }
+
+        return solveLinearSystem(xtx, xty)
+    }
+
+    private fun fitRidgeLogistic(rows: List<BinaryRegressionRow>): DoubleArray? {
+        val featureCount = rows.firstOrNull()?.features?.size ?: return null
+        var coefficients = DoubleArray(featureCount)
+
+        repeat(LOGISTIC_MAX_ITERATIONS) {
+            val xtwx = Array(featureCount) { DoubleArray(featureCount) }
+            val xtwz = DoubleArray(featureCount)
+
+            rows.forEach { row ->
+                val x = row.features
+                val eta = dot(coefficients, x)
+                val probability = logisticSigmoid(eta)
+                val weight = (probability * (1.0 - probability)).coerceAtLeast(LOGISTIC_MIN_WEIGHT)
+                val workingResponse = eta + (row.event - probability) / weight
+
+                for (i in 0 until featureCount) {
+                    xtwz[i] += x[i] * weight * workingResponse
+                    for (j in i until featureCount) {
+                        xtwx[i][j] += x[i] * weight * x[j]
+                    }
+                }
+            }
+
+            for (i in 0 until featureCount) {
+                for (j in 0 until i) {
+                    xtwx[i][j] = xtwx[j][i]
+                }
+            }
+            for (i in 1 until featureCount) {
+                xtwx[i][i] += REGRESSION_RIDGE_LAMBDA
+            }
+
+            val next = solveLinearSystem(xtwx, xtwz) ?: return null
+            var maxDelta = 0.0
+            for (index in coefficients.indices) {
+                val delta = abs(next[index] - coefficients[index])
+                if (delta > maxDelta) maxDelta = delta
+            }
+            coefficients = next
+            if (maxDelta < LOGISTIC_CONVERGENCE_EPS) {
+                return coefficients
+            }
+        }
+
+        return coefficients
+    }
+
+    private fun solveLinearSystem(
+        matrix: Array<DoubleArray>,
+        rhs: DoubleArray
+    ): DoubleArray? {
+        val size = rhs.size
+        if (matrix.size != size || matrix.any { row -> row.size != size }) return null
+
+        val augmented = Array(size) { row ->
+            DoubleArray(size + 1).also { target ->
+                for (col in 0 until size) {
+                    target[col] = matrix[row][col]
+                }
+                target[size] = rhs[row]
+            }
+        }
+
+        for (pivotCol in 0 until size) {
+            var pivotRow = pivotCol
+            var pivotAbs = abs(augmented[pivotRow][pivotCol])
+            for (candidate in (pivotCol + 1) until size) {
+                val candidateAbs = abs(augmented[candidate][pivotCol])
+                if (candidateAbs > pivotAbs) {
+                    pivotAbs = candidateAbs
+                    pivotRow = candidate
+                }
+            }
+            if (pivotAbs < 1e-9) return null
+
+            if (pivotRow != pivotCol) {
+                val temp = augmented[pivotCol]
+                augmented[pivotCol] = augmented[pivotRow]
+                augmented[pivotRow] = temp
+            }
+
+            val pivot = augmented[pivotCol][pivotCol]
+            for (col in pivotCol..size) {
+                augmented[pivotCol][col] /= pivot
+            }
+
+            for (row in 0 until size) {
+                if (row == pivotCol) continue
+                val factor = augmented[row][pivotCol]
+                if (factor == 0.0) continue
+                for (col in pivotCol..size) {
+                    augmented[row][col] -= factor * augmented[pivotCol][col]
+                }
+            }
+        }
+
+        return DoubleArray(size) { index -> augmented[index][size] }
+    }
+
+    private fun logisticSigmoid(value: Double): Double {
+        return if (value >= 0.0) {
+            1.0 / (1.0 + exp(-value))
+        } else {
+            val expValue = exp(value)
+            expValue / (1.0 + expValue)
+        }
+    }
+
+    private fun dot(a: DoubleArray, b: DoubleArray): Double {
+        var sum = 0.0
+        for (i in a.indices) {
+            sum += a[i] * b[i]
+        }
+        return sum
+    }
+
+    private fun riskLikelihoodBaseline(
+        linkedDays: List<LinkedDay>,
+        metric: RecoveryMetric
+    ): Double? {
+        val values = linkedDays.mapNotNull { linked -> metricValue(metric, linked.recovery) }
+        return values.average().takeUnless(Double::isNaN)
     }
 
     private fun behaviorExposure(behavior: BehaviorDefinition, log: DailyBehaviorLogEntity?): Boolean {
@@ -458,68 +953,17 @@ object InsightAnalyzer {
         return "${comparison.behavior.displayName} days were associated with $magnitude% $directionWord ${comparison.metric.shortLabel} based on ${comparison.exposedCount} mornings."
     }
 
-    private fun linearSlope(points: List<Pair<Double, Double>>): Double? {
-        if (points.size < 6) return null
-        val meanX = points.map { it.first }.average()
-        val meanY = points.map { it.second }.average()
-        val denominator = points.sumOf { (x, _) -> (x - meanX) * (x - meanX) }
-        if (denominator == 0.0) return null
-        val numerator = points.sumOf { (x, y) -> (x - meanX) * (y - meanY) }
-        return numerator / denominator
-    }
-
-    private fun logisticStyleCounts(
-        linkedDays: List<LinkedDay>,
-        behavior: BehaviorDefinition,
-        metric: RecoveryMetric,
-        baseline: Double
-    ): Quadruple<Int, Int, Int, Int> {
-        var exposedEvent = 0
-        var exposedNoEvent = 0
-        var unexposedEvent = 0
-        var unexposedNoEvent = 0
-
-        linkedDays.forEach { linked ->
-            val exposure = behaviorExposure(behavior, linked.behavior)
-            val outcome = metricValue(metric, linked.recovery) ?: return@forEach
-            val unfavorable = when (metric) {
-                RecoveryMetric.RESTING_HR -> outcome > baseline
-                RecoveryMetric.HRV, RecoveryMetric.SLEEP_DURATION -> outcome < baseline
-            }
-            if (exposure) {
-                if (unfavorable) exposedEvent++ else exposedNoEvent++
-            } else {
-                if (unfavorable) unexposedEvent++ else unexposedNoEvent++
-            }
-        }
-
-        return Quadruple(exposedEvent, exposedNoEvent, unexposedEvent, unexposedNoEvent)
-    }
-
-    private fun oddsRatio(
-        exposedEvent: Double,
-        exposedNoEvent: Double,
-        unexposedEvent: Double,
-        unexposedNoEvent: Double
-    ): Double {
-        val a = exposedEvent + 0.5
-        val b = exposedNoEvent + 0.5
-        val c = unexposedEvent + 0.5
-        val d = unexposedNoEvent + 0.5
-        return (a / b) / (c / d)
-    }
-
     private fun parseDate(raw: String): LocalDate? = runCatching { LocalDate.parse(raw) }.getOrNull()
 
-    private fun behaviorNumericValue(
+    private fun behaviorPredictorValue(
         behavior: BehaviorDefinition,
         log: DailyBehaviorLogEntity?
-    ): Double? {
-        val encoded = encodedBehaviorValue(behavior, log) ?: return null
+    ): Double {
+        val encoded = encodedBehaviorValue(behavior, log) ?: return 0.0
         return when (behavior.inputType) {
             BehaviorInputType.TOGGLE -> encoded.toBooleanStoredValue().let { if (it) 1.0 else 0.0 }
-            BehaviorInputType.NUMBER -> encoded.toNumberStoredValue()
-            BehaviorInputType.TIME -> encoded.toTimeStoredValue()?.toDouble()
+            BehaviorInputType.NUMBER -> encoded.toNumberStoredValue() ?: 0.0
+            BehaviorInputType.TIME -> (encoded.toTimeStoredValue()?.toDouble() ?: 0.0) / 60.0
         }
     }
 
@@ -532,13 +976,6 @@ object InsightAnalyzer {
 
     private fun Double.format(decimals: Int): String = "%.${decimals}f".format(this)
 }
-
-private data class Quadruple<A, B, C, D>(
-    val first: A,
-    val second: B,
-    val third: C,
-    val fourth: D
-)
 
 private fun String?.decodeCustomBehaviorStates(): Map<String, String> {
     if (this.isNullOrBlank()) return emptyMap()

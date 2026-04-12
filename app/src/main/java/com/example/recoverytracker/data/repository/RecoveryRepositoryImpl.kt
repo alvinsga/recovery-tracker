@@ -152,9 +152,7 @@ class RecoveryRepositoryImpl(
                 hrvRmssdSamples = hrvRecords.map {
                     InstantDoubleSample(time = it.time, value = it.heartRateVariabilityMillis)
                 },
-                sleepSessions = sleepRecords.map {
-                    InstantRangeSample(startTime = it.startTime, endTime = it.endTime)
-                },
+                sleepSessions = sleepRecords.flatMap { it.toNonAwakeIntervals() },
                 syncedAt = Instant.now(clock)
             )
 
@@ -388,6 +386,31 @@ class RecoveryRepositoryImpl(
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun SleepSessionRecord.toNonAwakeIntervals(): List<InstantRangeSample> {
+        if (stages.isEmpty()) {
+            return listOfNotNull(
+                InstantRangeSample(startTime = startTime, endTime = endTime)
+                    .takeIf { it.endTime > it.startTime }
+            )
+        }
+
+        return stages
+            .asSequence()
+            .filterNot { stage ->
+                stage.stage == SleepSessionRecord.STAGE_TYPE_AWAKE ||
+                    stage.stage == SleepSessionRecord.STAGE_TYPE_AWAKE_IN_BED ||
+                    stage.stage == SleepSessionRecord.STAGE_TYPE_OUT_OF_BED
+            }
+            .mapNotNull { stage ->
+                val interval = InstantRangeSample(
+                    startTime = maxOf(stage.startTime, startTime),
+                    endTime = minOf(stage.endTime, endTime)
+                )
+                interval.takeIf { it.endTime > it.startTime }
+            }
+            .toList()
     }
 
     private fun SQLiteDatabase.hasTable(tableName: String): Boolean {
