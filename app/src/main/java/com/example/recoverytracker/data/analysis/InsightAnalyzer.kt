@@ -120,7 +120,7 @@ object InsightAnalyzer {
         val metricSnapshots = buildMetricSnapshots(recoveryByDate)
         val regressionSignals = buildRegressionSignals(
             linkedDaysForDoseResponse = linkedDaysForDoseResponse,
-            linkedDaysForRiskLikelihood = linkedDaysForRiskLikelihood,
+            _linkedDaysForRiskLikelihood = linkedDaysForRiskLikelihood,
             minGroupSize = minGroupSize,
             behaviorDefinitions = behaviorDefinitions
         )
@@ -455,7 +455,7 @@ object InsightAnalyzer {
 
     private fun buildRegressionSignals(
         linkedDaysForDoseResponse: List<LinkedDay>,
-        linkedDaysForRiskLikelihood: List<LinkedDay>,
+        _linkedDaysForRiskLikelihood: List<LinkedDay>,
         minGroupSize: Int,
         behaviorDefinitions: List<BehaviorDefinition>
     ): List<RegressionSignal> {
@@ -490,41 +490,6 @@ object InsightAnalyzer {
                             message = "${predictor.label} was associated with ${abs(slope).format(2)} ${metric.unit} $direction ${metric.shortLabel} per +1 unit (n=${continuousRows.size}).",
                             sampleSize = continuousRows.size
                         )
-                    }
-                }
-            }
-
-            val riskBaseline = riskLikelihoodBaseline(linkedDaysForRiskLikelihood, metric)
-            if (riskBaseline != null) {
-                val binaryRows = buildBinaryRegressionRows(
-                    linkedDays = linkedDaysForRiskLikelihood,
-                    metric = metric,
-                    predictors = predictors,
-                    riskBaseline = riskBaseline
-                )
-                val eventCount = binaryRows.count { it.event > 0.5 }
-                if (
-                    binaryRows.size >= minimumRowsForModel &&
-                    eventCount in 1 until binaryRows.size
-                ) {
-                    val coefficients = fitRidgeLogistic(binaryRows)
-                    if (coefficients != null) {
-                        predictors.forEachIndexed { predictorIndex, predictor ->
-                            val featureIndex = predictorIndex + 1
-                            if (!hasPredictorSupportBinary(binaryRows, predictorIndex, minGroupSize)) return@forEachIndexed
-                            if (!hasFeatureVariationBinary(binaryRows, featureIndex)) return@forEachIndexed
-                            if (featureIndex !in coefficients.indices) return@forEachIndexed
-                            val coefficient = coefficients[featureIndex]
-                            if (!coefficient.isFinite()) return@forEachIndexed
-                            val oddsRatio = exp(coefficient)
-                            if (!oddsRatio.isFinite()) return@forEachIndexed
-                            val effectWord = if (oddsRatio >= 1.0) "higher" else "lower"
-                            signals += RegressionSignal(
-                                modelLabel = LOGISTIC_MODEL_LABEL,
-                                message = "${predictor.behavior.displayName} exposure showed ${oddsRatio.format(2)}x $effectWord odds of unfavorable ${metric.shortLabel} (n=${binaryRows.size}).",
-                                sampleSize = binaryRows.size
-                            )
-                        }
                     }
                 }
             }

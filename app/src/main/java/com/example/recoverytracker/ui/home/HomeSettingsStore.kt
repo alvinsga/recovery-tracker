@@ -3,6 +3,9 @@ package com.example.recoverytracker.ui.home
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.recoverytracker.data.analysis.BehaviorInputType
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 
 data class PersistedHomeSettings(
@@ -98,22 +101,40 @@ class HomeSettingsStore(context: Context) {
 
     private fun decodeBehaviorDefinition(raw: String): BehaviorLibraryDefinition? {
         val parts = raw.split('|')
-        if (parts.size != 3) return null
+        if (parts.size < 3) return null
         val id = parts[0].trim()
         if (id.isBlank()) return null
         val name = parts[1].trim()
         if (name.isBlank()) return null
         val inputType = runCatching { BehaviorInputType.valueOf(parts[2]) }.getOrNull()
             ?: BehaviorInputType.TOGGLE
+        val iconEmoji = parts.getOrNull(3)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { encoded ->
+                runCatching {
+                    URLDecoder.decode(encoded, StandardCharsets.UTF_8.name())
+                }.getOrNull()
+            }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         return BehaviorLibraryDefinition(
             id = id,
             name = name,
-            inputType = inputType
+            inputType = inputType,
+            iconEmoji = iconEmoji
         )
     }
 
     private fun encodeBehaviorDefinition(definition: BehaviorLibraryDefinition): String {
-        return "${definition.id.trim()}|${definition.name.trim()}|${definition.inputType.name}"
+        val encodedIcon = definition.iconEmoji
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { icon ->
+                URLEncoder.encode(icon, StandardCharsets.UTF_8.name())
+            }
+            .orEmpty()
+        return "${definition.id.trim()}|${definition.name.trim()}|${definition.inputType.name}|$encodedIcon"
     }
 
     private companion object {

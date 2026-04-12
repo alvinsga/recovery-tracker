@@ -25,7 +25,8 @@ data class BehaviorDraft(
 data class BehaviorLibraryDefinition(
     val id: String,
     val name: String,
-    val inputType: BehaviorInputType
+    val inputType: BehaviorInputType,
+    val iconEmoji: String? = null
 )
 
 data class BehaviorValueDraft(

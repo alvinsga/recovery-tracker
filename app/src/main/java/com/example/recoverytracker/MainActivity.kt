@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
                             onDefaultCaffeineTimeMinutesChange = viewModel::setDefaultCaffeineTimeMinutes,
                             onBehaviorTrackedChange = viewModel::setBehaviorTracked,
                             onAddBehavior = viewModel::addBehavior,
+                            onUpdateBehavior = viewModel::updateBehavior,
                             onRemoveBehavior = viewModel::removeBehavior,
                             onLoadRawData = viewModel::loadRawHealthConnectData,
                             onExportDatabase = {

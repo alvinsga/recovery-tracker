@@ -101,6 +101,7 @@ class HomeViewModel(
             trackedBehaviorIds = initialBehaviorLibrary.map { it.id }.toSet()
         )
         val persisted = homeSettingsStore.load(defaults)
+        val persistedWithIcons = resolveBehaviorIcons(persisted.behaviorLibrary)
         val boundedStartDate = persisted.analysisStartDate.coerceAtMost(today())
         selectedAnalysisStartDate.value = boundedStartDate
         selectedLogDate.value = selectedLogDate.value.coerceAtLeast(boundedStartDate).coerceAtMost(today())
@@ -114,8 +115,11 @@ class HomeViewModel(
         sleepTargetHours.value = persisted.sleepTargetHours.takeIf { it > 0.0 } ?: INITIAL_SLEEP_TARGET_HOURS
         defaultLateMealTimeMinutes.value = persisted.defaultLateMealTimeMinutes.coerceIn(0, (23 * 60) + 59)
         defaultCaffeineTimeMinutes.value = persisted.defaultCaffeineTimeMinutes.coerceIn(0, (23 * 60) + 59)
-        behaviorLibrary.value = persisted.behaviorLibrary
+        behaviorLibrary.value = persistedWithIcons
         trackedBehaviorIds.value = persisted.trackedBehaviorIds
+        if (persistedWithIcons != persisted.behaviorLibrary) {
+            persistSettings()
+        }
     }
 
     private fun persistSettings() {
@@ -446,10 +450,12 @@ class HomeViewModel(
             return
         }
 
+        val behaviorId = customBehaviorId(normalized)
         val addedBehavior = BehaviorLibraryDefinition(
-            id = customBehaviorId(normalized),
+            id = behaviorId,
             name = normalized,
-            inputType = inputType
+            inputType = inputType,
+            iconEmoji = defaultBehaviorIconForId(behaviorId)
         )
         val updatedBehaviors = (behaviorLibrary.value + addedBehavior).sortedBy { it.name.lowercase(Locale.US) }
         val updatedTracked = trackedBehaviorIds.value + addedBehavior.id
@@ -467,6 +473,81 @@ class HomeViewModel(
             }
         }
         persistSettings()
+        restartAnalyticsCollection()
+    }
+
+    fun updateBehavior(
+        behaviorId: String,
+        rawName: String,
+        inputType: BehaviorInputType,
+        rawIconEmoji: String
+    ) {
+        val existing = behaviorLibrary.value.firstOrNull { it.id == behaviorId } ?: return
+        val normalized = rawName
+            .trim()
+            .replace(Regex("\\s+"), " ")
+        if (normalized.isBlank()) return
+        val normalizedIconEmoji = normalizeBehaviorIconEmoji(rawIconEmoji) ?: defaultBehaviorIconForId(behaviorId)
+
+        val duplicate = behaviorLibrary.value.firstOrNull {
+            it.id != behaviorId && it.name.equals(normalized, ignoreCase = true)
+        }
+        if (duplicate != null) {
+            _uiState.update { current ->
+                if (current is HomeUiState.Ready) {
+                    current.copy(transientMessage = "A behavior named \"$normalized\" already exists.")
+                } else {
+                    current
+                }
+            }
+            return
+        }
+
+        val inputTypeChanged = existing.inputType != inputType
+        val nameChanged = existing.name != normalized
+        val iconChanged = existing.iconEmoji != normalizedIconEmoji
+        if (!inputTypeChanged && !nameChanged && !iconChanged) return
+
+        val updatedBehavior = existing.copy(
+            name = normalized,
+            inputType = inputType,
+            iconEmoji = normalizedIconEmoji
+        )
+        val updatedBehaviors = behaviorLibrary.value
+            .map { definition ->
+                if (definition.id == behaviorId) updatedBehavior else definition
+            }
+            .sortedBy { it.name.lowercase(Locale.US) }
+        behaviorLibrary.value = updatedBehaviors
+        _uiState.update { current ->
+            if (current is HomeUiState.Ready) {
+                val migratedDraft = if (inputTypeChanged) {
+                    val currentValue = current.behaviorDraft.behaviorValues[behaviorId] ?: BehaviorValueDraft()
+                    val migratedValue = migrateBehaviorDraftValue(
+                        value = currentValue,
+                        behaviorId = behaviorId,
+                        previousInputType = existing.inputType,
+                        updatedInputType = inputType
+                    )
+                    current.behaviorDraft.copy(
+                        behaviorValues = current.behaviorDraft.behaviorValues + (behaviorId to migratedValue)
+                    )
+                } else {
+                    current.behaviorDraft
+                }
+                current.copy(
+                    behaviorLibrary = updatedBehaviors,
+                    behaviorDraft = migratedDraft,
+                    transientMessage = null
+                )
+            } else {
+                current
+            }
+        }
+        persistSettings()
+        if (inputTypeChanged) {
+            scheduleAutoSave()
+        }
         restartAnalyticsCollection()
     }
 
@@ -815,8 +896,44 @@ class HomeViewModel(
             BehaviorLibraryDefinition(
                 id = builtIn.id,
                 name = type.displayName,
-                inputType = builtIn.inputType
+                inputType = builtIn.inputType,
+                iconEmoji = defaultBehaviorIconForId(builtIn.id)
             )
+        }
+    }
+
+    private fun defaultBehaviorIconForId(behaviorId: String): String {
+        return when (behaviorId) {
+            builtInBehaviorId(BehaviorType.ALCOHOL) -> "\uD83C\uDF77"
+            builtInBehaviorId(BehaviorType.LATE_MEAL) -> "\uD83C\uDF7D"
+            builtInBehaviorId(BehaviorType.HIGH_SUGAR) -> "\uD83C\uDF6C"
+            builtInBehaviorId(BehaviorType.CAFFEINE) -> "\u2615"
+            builtInBehaviorId(BehaviorType.CANNABIS) -> "\uD83C\uDF3F"
+            builtInBehaviorId(BehaviorType.MEDITATION) -> "\uD83E\uDDD8"
+            builtInBehaviorId(BehaviorType.ZONE_TWO_CARDIO) -> "\uD83C\uDFC3"
+            builtInBehaviorId(BehaviorType.HYDRATION) -> "\uD83D\uDCA7"
+            builtInBehaviorId(BehaviorType.SCREEN_USED_BEFORE_BED) -> "\uD83D\uDCF1"
+            builtInBehaviorId(BehaviorType.MAGNESIUM) -> "\uD83D\uDC8A"
+            builtInBehaviorId(BehaviorType.TRAVEL) -> "\u2708\uFE0F"
+            else -> "\u2795"
+        }
+    }
+
+    private fun normalizeBehaviorIconEmoji(rawIconEmoji: String): String? {
+        return rawIconEmoji.trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun resolveBehaviorIcons(
+        behaviorDefinitions: List<BehaviorLibraryDefinition>
+    ): List<BehaviorLibraryDefinition> {
+        return behaviorDefinitions.map { definition ->
+            val icon = definition.iconEmoji?.trim().takeIf { !it.isNullOrEmpty() }
+                ?: defaultBehaviorIconForId(definition.id)
+            if (icon == definition.iconEmoji) {
+                definition
+            } else {
+                definition.copy(iconEmoji = icon)
+            }
         }
     }
 
@@ -832,6 +949,49 @@ class HomeViewModel(
         return when (behaviorId) {
             builtInBehaviorId(BehaviorType.ZONE_TWO_CARDIO) -> BehaviorDraft.INITIAL_DEFAULT_ZONE_TWO_CARDIO_MINUTES.toString()
             else -> "1"
+        }
+    }
+
+    private fun migrateBehaviorDraftValue(
+        value: BehaviorValueDraft,
+        behaviorId: String,
+        previousInputType: BehaviorInputType,
+        updatedInputType: BehaviorInputType
+    ): BehaviorValueDraft {
+        if (previousInputType == updatedInputType) return value
+
+        return when (updatedInputType) {
+            BehaviorInputType.TOGGLE -> BehaviorValueDraft(
+                enabled = when (previousInputType) {
+                    BehaviorInputType.TOGGLE -> value.enabled
+                    BehaviorInputType.NUMBER -> value.numericInput.trim().isNotEmpty()
+                    BehaviorInputType.TIME -> value.timeMinutes != null
+                }
+            )
+
+            BehaviorInputType.NUMBER -> BehaviorValueDraft(
+                numericInput = when (previousInputType) {
+                    BehaviorInputType.TOGGLE -> {
+                        if (value.enabled) defaultNumericInputForBehavior(behaviorId) else ""
+                    }
+                    BehaviorInputType.NUMBER -> value.numericInput
+                    BehaviorInputType.TIME -> value.timeMinutes?.toString().orEmpty()
+                }
+            )
+
+            BehaviorInputType.TIME -> BehaviorValueDraft(
+                timeMinutes = when (previousInputType) {
+                    BehaviorInputType.TOGGLE -> {
+                        if (value.enabled) defaultTimeForBehavior(behaviorId) else null
+                    }
+                    BehaviorInputType.NUMBER -> {
+                        value.numericInput.trim()
+                            .takeIf(String::isNotEmpty)
+                            ?.let { defaultTimeForBehavior(behaviorId) }
+                    }
+                    BehaviorInputType.TIME -> value.timeMinutes
+                }
+            )
         }
     }
 
